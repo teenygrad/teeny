@@ -138,3 +138,76 @@ impl Drop for TritonCompiler {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use melior::ir::Module;
+
+    use super::TritonCompiler;
+    use crate::ffi::CompileOptions;
+    use crate::test::create_test_context;
+    use crate::triton::load_triton_dialect;
+
+    /// A 16-entry i8 table read per lane through `tt.gather`: NVFP4's E2M1
+    /// decode, which must stay in registers to be worth doing.
+    const GATHER_I8_TABLE: &str = r#"
+module {
+  tt.func public @gather_table(%t: !tt.ptr<i8>, %i: !tt.ptr<i32>, %o: !tt.ptr<i8>) {
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %tp = tt.splat %t : !tt.ptr<i8> -> tensor<16x!tt.ptr<i8>>
+    %ta = tt.addptr %tp, %r : tensor<16x!tt.ptr<i8>>, tensor<16xi32>
+    %table = tt.load %ta : tensor<16x!tt.ptr<i8>>
+    %ip = tt.splat %i : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
+    %ia = tt.addptr %ip, %r : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
+    %idx = tt.load %ia : tensor<16x!tt.ptr<i32>>
+    %g = tt.gather %table[%idx] {axis = 0 : i32} : (tensor<16xi8>, tensor<16xi32>) -> tensor<16xi8>
+    %op = tt.splat %o : !tt.ptr<i8> -> tensor<16x!tt.ptr<i8>>
+    %oa = tt.addptr %op, %r : tensor<16x!tt.ptr<i8>>, tensor<16xi32>
+    tt.store %oa, %g : tensor<16x!tt.ptr<i8>>
+    tt.return
+  }
+}
+"#;
+
+    /// Compiles `GATHER_I8_TABLE` for riscv64 with `features` and returns the
+    /// assembly, or `None` if no assembly was produced.
+    ///
+    /// The result of `compile` is not checked: its last step links a shared
+    /// library with `ld.lld`, which teenyc finds in its sysroot but a unit test
+    /// has no sysroot to find it in. The assembly is emitted before that step.
+    fn riscv_asm(features: &str) -> Option<String> {
+        let context = create_test_context();
+        load_triton_dialect(&context);
+        let module = Module::parse(&context, GATHER_I8_TABLE).expect("valid TTIR");
+
+        let cpu = CString::new("generic-rv64").unwrap();
+        let features = CString::new(features).unwrap();
+        let mut options = CompileOptions::default_riscv();
+        // Safety: default_riscv() selects the riscv variant of the union, and
+        // `cpu` and `features` outlive the compiler that reads them.
+        unsafe {
+            options.data.riscv.cpu = cpu.as_ptr();
+            options.data.riscv.features = features.as_ptr();
+        }
+        let mut compiler = TritonCompiler::new(context.to_raw(), "riscv", &options)?;
+        let _linked = compiler.compile(module.to_raw());
+        compiler.get_asm().filter(|asm| !asm.is_empty()).map(str::to_owned)
+    }
+
+    #[test]
+    fn gather_lowers_to_vrgather_with_rvv() {
+        let asm = riscv_asm("+m,+a,+f,+d,+c,+v").expect("tt.gather compiles for RVV");
+        assert!(asm.contains("vrgather.vv"), "expected vrgather.vv in:\n{asm}");
+        // The table is in registers; an indexed load would mean it went
+        // through memory.
+        assert!(!asm.contains("vluxei"), "unexpected indexed load in:\n{asm}");
+    }
+
+    #[test]
+    fn gather_compiles_without_rvv() {
+        let asm = riscv_asm("+m,+a,+f,+d,+c").expect("tt.gather compiles without RVV");
+        assert!(!asm.contains("vrgather"), "vrgather without the V extension:\n{asm}");
+    }
+}

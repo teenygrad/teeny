@@ -260,7 +260,12 @@ LogicalResult CpuBackend::makeTTCIR(MLIRContext &context, ModuleOp module) {
              /*useGatherScatter=*/true, kAssumeInBounds);
   addCpuPass(pm, CpuPass::ttcpuir_convert_ptr_ops);
   addCpuPass(pm, CpuPass::ttcpuir_convert_elementwise_ops);
-  addCpuPass(pm, CpuPass::ttcpuir_convert_elem_manip_ops);
+  // tt.gather becomes one vrgather.vv when the target has RVV; the intrinsic
+  // is RISC-V's own, so every other target takes the portable lowering.
+  const bool useRvvGather =
+      llvm::StringRef(getTargetArch()).starts_with("riscv") &&
+      getTargetFeatures().count("v") != 0;
+  addCpuPass(pm, CpuPass::ttcpuir_convert_elem_manip_ops, useRvvGather);
   addCpuPass(pm, CpuPass::ttcpuir_convert_dot_op);
   addCpuPass(pm, CpuPass::ttcpuir_convert_histogram_op);
   addCpuPass(pm, CpuPass::ttcpuir_convert_reduction_op,
@@ -444,6 +449,10 @@ std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,
 
   case CpuPass::ttcpuir_convert_dot_product:
     pm.addPass(cpu::createConvertDotProduct(arg0));
+    break;
+
+  case CpuPass::ttcpuir_convert_elem_manip_ops:
+    pm.addPass(cpu::createConvertElemManipOps(arg0));
     break;
 
   default:
