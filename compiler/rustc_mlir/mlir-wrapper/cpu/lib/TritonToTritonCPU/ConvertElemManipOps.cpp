@@ -217,9 +217,8 @@ struct SplitOpConversion : public OpConversionPattern<triton::SplitOp> {
 // correct on every target but is a memory gather.
 struct GatherOpConversion : public OpConversionPattern<triton::GatherOp> {
   GatherOpConversion(const TypeConverter &typeConverter, MLIRContext *context,
-                     bool useRvvGather)
-      : OpConversionPattern(typeConverter, context),
-        useRvvGather(useRvvGather) {}
+                     unsigned rvvMinVlen)
+      : OpConversionPattern(typeConverter, context), rvvMinVlen(rvvMinVlen) {}
 
   LogicalResult
   matchAndRewrite(triton::GatherOp op, OpAdaptor adaptor,
@@ -234,7 +233,7 @@ struct GatherOpConversion : public OpConversionPattern<triton::GatherOp> {
       return rewriter.notifyMatchFailure(
           op, "only 1-D tt.gather is lowered for CPU targets");
 
-    if (useRvvGather) {
+    if (rvvMinVlen != 0) {
       if (Value result = lowerToVrgather(op.getLoc(), src, indices, resTy,
                                          rewriter)) {
         rewriter.replaceOp(op, result);
@@ -259,13 +258,15 @@ private:
     if (width < 8 || width > 64)
       return {};
 
-    // A scalable vector's minimum length is its element count at VLEN=64, so
-    // this many elements fit at every VLEN. 64/width is LMUL=1; past LMUL=8
-    // there is no register group to hold it.
+    // <vscale x M x T> holds M * VLEN / 64 elements, and VLEN is at least
+    // rvvMinVlen, so M is sized for that VLEN: sizing for VLEN=64 would ask for
+    // eight times the registers on a VLEN=512 target and refuse tables that
+    // fit. 64/width is LMUL=1; past LMUL=8 there is no register group.
     const int64_t lanes =
         std::max(srcTy.getNumElements(), idxTy.getNumElements());
-    const int64_t minElems =
-        std::max<int64_t>(64 / width, llvm::PowerOf2Ceil(lanes));
+    const int64_t vscaleMin = std::max<int64_t>(1, rvvMinVlen / 64);
+    const int64_t minElems = std::max<int64_t>(
+        64 / width, llvm::PowerOf2Ceil(llvm::divideCeil(lanes, vscaleMin)));
     if (minElems * width > 64 * 8)
       return {};
 
@@ -317,7 +318,7 @@ private:
                                     ValueRange{c0}, indices, mask, passThru);
   }
 
-  bool useRvvGather;
+  unsigned rvvMinVlen;
 };
 
 struct ConvertElemManipOps
@@ -325,8 +326,8 @@ struct ConvertElemManipOps
   using ConvertElemManipOpsBase::ConvertElemManipOpsBase;
 
   ConvertElemManipOps() : ConvertElemManipOpsBase() {}
-  ConvertElemManipOps(bool useRvvGather) : ConvertElemManipOpsBase() {
-    this->useRvvGather = useRvvGather;
+  ConvertElemManipOps(unsigned rvvMinVlen) : ConvertElemManipOpsBase() {
+    this->rvvMinVlen = rvvMinVlen;
   }
 
   void runOnOperation() override {
@@ -345,7 +346,7 @@ struct ConvertElemManipOps
     patterns.add<JoinOpConversion>(typeConverter, context);
     patterns.add<CatOpConversion>(typeConverter, context);
     patterns.add<SplitOpConversion>(typeConverter, context);
-    patterns.add<GatherOpConversion>(typeConverter, context, useRvvGather);
+    patterns.add<GatherOpConversion>(typeConverter, context, rvvMinVlen);
 
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
       return signalPassFailure();
@@ -363,8 +364,8 @@ std::unique_ptr<OperationPass<ModuleOp>> createConvertElemManipOps() {
 }
 
 std::unique_ptr<OperationPass<ModuleOp>>
-createConvertElemManipOps(bool useRvvGather) {
-  return std::make_unique<ConvertElemManipOps>(useRvvGather);
+createConvertElemManipOps(unsigned rvvMinVlen) {
+  return std::make_unique<ConvertElemManipOps>(rvvMinVlen);
 }
 
 } // namespace cpu

@@ -143,6 +143,13 @@ protected:
 
   std::optional<Error> addCpuPass(PassManager &pm, CpuPass pass, bool arg0);
 
+  std::optional<Error> addCpuPass(PassManager &pm, CpuPass pass,
+                                  unsigned arg0);
+
+  /// The minimum VLEN, in bits, the target's RVV guarantees: 128 for V, more
+  /// with a Zvl<N>b feature, and 0 when the target has no RVV.
+  unsigned rvvMinVlen() const;
+
   std::optional<Error> addCpuPass(PassManager &pm, CpuPass pass, bool arg0,
                                   bool arg1);
 

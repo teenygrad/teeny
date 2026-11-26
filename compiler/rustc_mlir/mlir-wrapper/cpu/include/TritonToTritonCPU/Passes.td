@@ -47,9 +47,9 @@ def ConvertElemManipOps : Pass<"triton-cpu-convert-elem-manip-ops", "mlir::Modul
 
     }];
     let options = [
-        Option<"useRvvGather", "use-rvv-gather",
-               "bool", /*default*/"false",
-               "Lower 1-D tt.gather to RVV vrgather.vv instead of a stack-buffer gather.">
+        Option<"rvvMinVlen", "rvv-min-vlen",
+               "unsigned", /*default*/"0",
+               "The target's minimum RVV VLEN in bits, which sizes tt.gather's vrgather.vv; 0 for no RVV, which takes a stack-buffer gather.">
     ];
     let constructor = "mlir::triton::cpu::createConvertElemManipOps()";
 
