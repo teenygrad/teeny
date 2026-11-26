@@ -271,8 +271,9 @@ private:
       return {};
 
     // vrgather.vv takes indices as wide as the data, so a 16-entry i8 table
-    // is indexed by i8. The table is at most 512 elements, and an index past
-    // its end reads 0 rather than faulting.
+    // is indexed by i8. The table is at most 512 elements. An index past its
+    // end reads an unspecified lane rather than faulting, as tt.gather leaves
+    // out-of-range indices undefined.
     auto intTy = rewriter.getIntegerType(width);
     auto fixedIdxTy = VectorType::get(idxTy.getShape(), intTy);
     const unsigned idxWidth = idxTy.getElementType().getIntOrFloatBitWidth();
@@ -283,20 +284,22 @@ private:
 
     auto scalableTy = VectorType::get({minElems}, elemTy, {true});
     auto scalableIdxTy = VectorType::get({minElems}, intTy, {true});
-    Value zeros = arith::ConstantOp::create(
-        rewriter, loc, scalableTy, rewriter.getZeroAttr(scalableTy));
-    Value zeroIdx = arith::ConstantOp::create(
-        rewriter, loc, scalableIdxTy, rewriter.getZeroAttr(scalableIdxTy));
+    // Poison, not zeros, for every lane nothing reads: the lanes past the
+    // fixed vectors and the instruction's passthrough. With a defined value
+    // there LLVM must keep the tail undisturbed, which costs a whole register
+    // group copy before every vrgather and every index computation.
+    Value poison = LLVM::PoisonOp::create(rewriter, loc, scalableTy);
+    Value poisonIdx = LLVM::PoisonOp::create(rewriter, loc, scalableIdxTy);
     Value table =
-        vector::ScalableInsertOp::create(rewriter, loc, src, zeros, 0);
+        vector::ScalableInsertOp::create(rewriter, loc, src, poison, 0);
     Value lanesIdx =
-        vector::ScalableInsertOp::create(rewriter, loc, indices, zeroIdx, 0);
+        vector::ScalableInsertOp::create(rewriter, loc, indices, poisonIdx, 0);
     Value vl = arith::ConstantIntOp::create(rewriter, loc,
                                             idxTy.getNumElements(), 64);
     auto gathered = LLVM::CallIntrinsicOp::create(
         rewriter, loc, scalableTy,
         rewriter.getStringAttr("llvm.riscv.vrgather.vv"),
-        ValueRange{zeros, table, lanesIdx, vl});
+        ValueRange{poison, table, lanesIdx, vl});
     return vector::ScalableExtractOp::create(rewriter, loc, resTy,
                                              gathered.getResult(0), 0);
   }
