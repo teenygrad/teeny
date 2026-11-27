@@ -82,12 +82,31 @@ struct DotToVNNI : public OpRewritePattern<cpu::DotOp> {
       if (perm.size() == 2 && perm[0] == 1 && perm[1] == 0)
         bT = tr.getVector(); // [N, K]
     }
+    // b = reshape(transpose(P, [0, 2, 1])) with P = [K / 4, N, 4]: chunk q is P[q],
+    // already packed -- the layout a kernel builds from bytes it decoded in place.
+    Value bChunks;
+    if (!bT) {
+      if (auto sc = op.getB().getDefiningOp<vector::ShapeCastOp>())
+        if (auto tr = sc.getSource().getDefiningOp<vector::TransposeOp>()) {
+          ArrayRef<int64_t> perm = tr.getPermutation();
+          auto pTy = cast<VectorType>(tr.getVector().getType());
+          if (perm.size() == 3 && perm[0] == 0 && perm[1] == 2 && perm[2] == 1 &&
+              pTy.getDimSize(0) == K / 4 && pTy.getDimSize(1) == N &&
+              pTy.getDimSize(2) == 4)
+            bChunks = tr.getVector();
+        }
+    }
     Value bias = arith::ConstantOp::create(
         rewriter, loc, DenseElementsAttr::get(VectorType::get({N * 4}, i8),
                                               rewriter.getI8IntegerAttr(-128)));
     for (int64_t q = 0; q < Q; ++q) {
       Value bytes; // vector<4N x i8> in (n, i) order
-      if (bT) {
+      if (bChunks) {
+        Value tile = vector::ExtractOp::create(rewriter, loc, bChunks,
+                                               ArrayRef<int64_t>{q}); // <N x 4>
+        bytes = vector::ShapeCastOp::create(
+            rewriter, loc, VectorType::get({N * 4}, i8), tile);
+      } else if (bT) {
         Value tile = vector::ExtractStridedSliceOp::create(
             rewriter, loc, bT, ArrayRef<int64_t>{0, 4 * q},
             ArrayRef<int64_t>{N, 4}, ArrayRef<int64_t>{1, 1});
