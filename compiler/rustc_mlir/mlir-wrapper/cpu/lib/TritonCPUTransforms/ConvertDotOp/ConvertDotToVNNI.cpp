@@ -150,6 +150,17 @@ struct DotToVNNI : public OpRewritePattern<cpu::DotOp> {
           arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(128)));
       Value corrV = vector::BroadcastOp::create(rewriter, loc, laneTy, corr);
 
+      // Each chunk's four activation bytes, broadcast once for every lane group.
+      // LLVM 23's vpdpbusd.256 takes its two byte operands as <32 x i8>.
+      auto bytesTy = VectorType::get({kLanes * 4}, i8);
+      SmallVector<Value> xs;
+      for (int64_t q = 0; q < Q; ++q) {
+        Value x = vector::BroadcastOp::create(
+            rewriter, loc, laneTy,
+            vector::ExtractOp::create(rewriter, loc, aWords, ArrayRef<int64_t>{q}));
+        xs.push_back(vector::BitCastOp::create(rewriter, loc, bytesTy, x));
+      }
+
       Value cRow = vector::ExtractOp::create(rewriter, loc, c, ArrayRef<int64_t>{m});
       Value outRow = cRow;
       for (int64_t g = 0; g < N / kLanes; ++g) {
@@ -161,14 +172,9 @@ struct DotToVNNI : public OpRewritePattern<cpu::DotOp> {
           Value w = vector::ExtractStridedSliceOp::create(
               rewriter, loc, packed[q], ArrayRef<int64_t>{g * kLanes},
               ArrayRef<int64_t>{kLanes}, ArrayRef<int64_t>{1});
-          Value x = vector::BroadcastOp::create(
-              rewriter, loc, laneTy,
-              vector::ExtractOp::create(rewriter, loc, aWords, ArrayRef<int64_t>{q}));
           // vpdpbusd(acc, u8 x 4, s8 x 4): weights biased to u8, activations s8.
-          // LLVM 23 takes the two byte operands as <32 x i8>.
-          auto bytesTy = VectorType::get({kLanes * 4}, i8);
           Value wb = vector::BitCastOp::create(rewriter, loc, bytesTy, w);
-          Value xb = vector::BitCastOp::create(rewriter, loc, bytesTy, x);
+          Value xb = xs[q];
           acc = LLVM::CallIntrinsicOp::create(
                     rewriter, loc, laneTy,
                     rewriter.getStringAttr("llvm.x86.avx512.vpdpbusd.256"),
