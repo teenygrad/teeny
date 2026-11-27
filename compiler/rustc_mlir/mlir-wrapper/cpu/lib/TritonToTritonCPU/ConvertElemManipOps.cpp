@@ -213,12 +213,17 @@ struct SplitOpConversion : public OpConversionPattern<triton::SplitOp> {
 // are placed in the low lanes of a scalable vector large enough to hold them at
 // any VLEN, and `vl` limits the instruction to the lanes the result needs.
 //
+// On x86 with SSSE3/AVX2, a table of at most 16 bytes is `pshufb` (32 lanes per
+// `vpshufb ymm`), and one of at most 8 32-bit elements is `vpermd`/`vpermps`.
+//
 // Elsewhere the table goes through a stack buffer and a `vector.gather`, which is
-// correct on every target but is a memory gather.
+// correct on every target but is a memory gather: on x86, a lane-by-lane loop of
+// address extracts and byte inserts.
 struct GatherOpConversion : public OpConversionPattern<triton::GatherOp> {
   GatherOpConversion(const TypeConverter &typeConverter, MLIRContext *context,
-                     unsigned rvvMinVlen)
-      : OpConversionPattern(typeConverter, context), rvvMinVlen(rvvMinVlen) {}
+                     unsigned rvvMinVlen, unsigned x86ShuffleBits)
+      : OpConversionPattern(typeConverter, context), rvvMinVlen(rvvMinVlen),
+        x86ShuffleBits(x86ShuffleBits) {}
 
   LogicalResult
   matchAndRewrite(triton::GatherOp op, OpAdaptor adaptor,
@@ -236,6 +241,13 @@ struct GatherOpConversion : public OpConversionPattern<triton::GatherOp> {
     if (rvvMinVlen != 0) {
       if (Value result = lowerToVrgather(op.getLoc(), src, indices, resTy,
                                          rewriter)) {
+        rewriter.replaceOp(op, result);
+        return success();
+      }
+    }
+    if (x86ShuffleBits != 0) {
+      if (Value result =
+              lowerToX86Shuffle(op.getLoc(), src, indices, resTy, rewriter)) {
         rewriter.replaceOp(op, result);
         return success();
       }
@@ -304,6 +316,92 @@ private:
                                              gathered.getResult(0), 0);
   }
 
+  // Lanes are processed one register at a time: 32 bytes or 8 dwords with AVX2,
+  // 16 bytes with SSSE3. The table is padded to one 128-bit lane of bytes
+  // (repeated into both halves for vpshufb ymm, which shuffles within each
+  // 128-bit half) or to 8 dwords. tt.gather leaves out-of-range indices
+  // undefined; here they read some lane (pshufb zeroes on bit 7), never fault.
+  Value lowerToX86Shuffle(Location loc, Value src, Value indices,
+                          VectorType resTy,
+                          ConversionPatternRewriter &rewriter) const {
+    auto srcTy = cast<VectorType>(src.getType());
+    auto idxTy = cast<VectorType>(indices.getType());
+    Type elemTy = srcTy.getElementType();
+    if (!elemTy.isIntOrFloat())
+      return {};
+    const unsigned width = elemTy.getIntOrFloatBitWidth();
+    const int64_t tableLen = srcTy.getNumElements();
+    const int64_t n = idxTy.getNumElements();
+
+    int64_t chunk = 0, padTo = 0;
+    const char *intrinsic = nullptr;
+    if (width == 8 && tableLen <= 16) {
+      padTo = 16;
+      if (x86ShuffleBits >= 256 && n % 32 == 0) {
+        chunk = 32;
+        intrinsic = "llvm.x86.avx2.pshuf.b";
+      } else if (n % 16 == 0) {
+        chunk = 16;
+        intrinsic = "llvm.x86.ssse3.pshuf.b.128";
+      }
+    } else if (width == 32 && tableLen <= 8 && x86ShuffleBits >= 256 &&
+               n % 8 == 0) {
+      padTo = 8;
+      chunk = 8;
+      intrinsic =
+          elemTy.isF32() ? "llvm.x86.avx2.permps" : "llvm.x86.avx2.permd";
+    }
+    if (chunk == 0)
+      return {};
+
+    // Indices as wide as the shuffle takes them: i8 for pshufb, i32 for vperm.
+    auto idxElemTy = rewriter.getIntegerType(width == 8 ? 8 : 32);
+    auto fixedIdxTy = VectorType::get({n}, idxElemTy);
+    const unsigned idxWidth = idxTy.getElementType().getIntOrFloatBitWidth();
+    if (idxWidth > idxElemTy.getWidth())
+      indices = arith::TruncIOp::create(rewriter, loc, fixedIdxTy, indices);
+    else if (idxWidth < idxElemTy.getWidth())
+      indices = arith::ExtUIOp::create(rewriter, loc, fixedIdxTy, indices);
+
+    SmallVector<int64_t> padMask;
+    for (int64_t i = 0; i < chunk; ++i)
+      padMask.push_back((i % padTo) < tableLen ? (i % padTo) : 0);
+    Value table = vector::ShuffleOp::create(rewriter, loc, src, src, padMask);
+
+    auto chunkTy = VectorType::get({chunk}, elemTy);
+    SmallVector<Value> parts;
+    for (int64_t off = 0; off < n; off += chunk) {
+      Value idx = indices;
+      if (n != chunk)
+        idx = vector::ExtractStridedSliceOp::create(
+            rewriter, loc, indices, ArrayRef<int64_t>{off},
+            ArrayRef<int64_t>{chunk}, ArrayRef<int64_t>{1});
+      auto call = LLVM::CallIntrinsicOp::create(
+          rewriter, loc, chunkTy, rewriter.getStringAttr(intrinsic),
+          ValueRange{table, idx});
+      parts.push_back(call.getResult(0));
+    }
+    // Concatenate the chunks back into one vector of n lanes.
+    while (parts.size() > 1) {
+      SmallVector<Value> next;
+      for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+        int64_t a = cast<VectorType>(parts[i].getType()).getNumElements();
+        int64_t b = cast<VectorType>(parts[i + 1].getType()).getNumElements();
+        SmallVector<int64_t> mask(a + b);
+        std::iota(mask.begin(), mask.end(), 0);
+        next.push_back(vector::ShuffleOp::create(rewriter, loc, parts[i],
+                                                 parts[i + 1], mask));
+      }
+      if (parts.size() % 2)
+        next.push_back(parts.back());
+      parts = std::move(next);
+    }
+    Value result = parts.front();
+    if (result.getType() != resTy)
+      result = vector::ShapeCastOp::create(rewriter, loc, resTy, result);
+    return result;
+  }
+
   Value lowerThroughMemory(Location loc, Value src, Value indices,
                            VectorType resTy,
                            ConversionPatternRewriter &rewriter) const {
@@ -322,6 +420,7 @@ private:
   }
 
   unsigned rvvMinVlen;
+  unsigned x86ShuffleBits;
 };
 
 struct ConvertElemManipOps
@@ -331,6 +430,11 @@ struct ConvertElemManipOps
   ConvertElemManipOps() : ConvertElemManipOpsBase() {}
   ConvertElemManipOps(unsigned rvvMinVlen) : ConvertElemManipOpsBase() {
     this->rvvMinVlen = rvvMinVlen;
+  }
+  ConvertElemManipOps(unsigned rvvMinVlen, unsigned x86ShuffleBits)
+      : ConvertElemManipOpsBase() {
+    this->rvvMinVlen = rvvMinVlen;
+    this->x86ShuffleBits = x86ShuffleBits;
   }
 
   void runOnOperation() override {
@@ -349,7 +453,8 @@ struct ConvertElemManipOps
     patterns.add<JoinOpConversion>(typeConverter, context);
     patterns.add<CatOpConversion>(typeConverter, context);
     patterns.add<SplitOpConversion>(typeConverter, context);
-    patterns.add<GatherOpConversion>(typeConverter, context, rvvMinVlen);
+    patterns.add<GatherOpConversion>(typeConverter, context, rvvMinVlen,
+                                      x86ShuffleBits);
 
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
       return signalPassFailure();
@@ -369,6 +474,11 @@ std::unique_ptr<OperationPass<ModuleOp>> createConvertElemManipOps() {
 std::unique_ptr<OperationPass<ModuleOp>>
 createConvertElemManipOps(unsigned rvvMinVlen) {
   return std::make_unique<ConvertElemManipOps>(rvvMinVlen);
+}
+
+std::unique_ptr<OperationPass<ModuleOp>>
+createConvertElemManipOps(unsigned rvvMinVlen, unsigned x86ShuffleBits) {
+  return std::make_unique<ConvertElemManipOps>(rvvMinVlen, x86ShuffleBits);
 }
 
 } // namespace cpu

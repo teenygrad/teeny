@@ -435,6 +435,17 @@ std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass) {
   return std::nullopt;
 }
 
+unsigned CpuBackend::x86ShuffleBits() const {
+  if (getTargetArch() != "x86_64")
+    return 0;
+  const std::set<std::string> features = getTargetFeatures();
+  if (features.count("avx2"))
+    return 256;
+  if (features.count("ssse3"))
+    return 128;
+  return 0;
+}
+
 std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,
                                             unsigned arg0) {
   m_last_error = std::nullopt;
@@ -442,7 +453,7 @@ std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,
 
   switch (pass) {
   case CpuPass::ttcpuir_convert_elem_manip_ops:
-    pm.addPass(cpu::createConvertElemManipOps(arg0));
+    pm.addPass(cpu::createConvertElemManipOps(arg0, x86ShuffleBits()));
     break;
 
   default:

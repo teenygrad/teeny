@@ -151,6 +151,10 @@ protected:
   /// gather then takes the portable stack-buffer lowering.
   virtual unsigned rvvMinVlen() const { return 0; }
 
+  /// Width in bits of the x86 shuffles tt.gather can use: 256 with AVX2, 128
+  /// with SSSE3, 0 on other targets.
+  unsigned x86ShuffleBits() const;
+
   std::optional<Error> addCpuPass(PassManager &pm, CpuPass pass, bool arg0,
                                   bool arg1);
 
