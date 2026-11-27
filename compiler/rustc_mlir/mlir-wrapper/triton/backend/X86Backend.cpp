@@ -131,7 +131,13 @@ std::unique_ptr<llvm::TargetMachine> X86Backend::createTargetMachine() {
     llvm::errs() << "X86Backend: " << m_resolve_error << "\n";
     return nullptr;
   }
-  return ElfCpuBackend::createTargetMachine();
+  auto tm = ElfCpuBackend::createTargetMachine();
+  // Fuse a multiply feeding an add into one FMA, as GPU backends do by default.
+  // It rounds once instead of twice. TEENYC_X86_NO_FMA=1 keeps them separate.
+  if (tm && !std::getenv("TEENYC_X86_NO_FMA")) {
+    tm->Options.AllowFPOpFusion = llvm::FPOpFusion::Fast;
+  }
+  return tm;
 }
 
 bool X86Backend::useVecLib(const std::set<std::string> &features) const {
