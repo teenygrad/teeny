@@ -7,6 +7,7 @@ add_mlir_dialect_library(TritonCPUTransforms
     ConvertDotOp/ConvertDotToFMA.cpp
     ConvertDotOp/ConvertDotOpToUkernelOps.cpp
     ConvertDotOp/ConvertDotToNanokernel.cpp
+    ConvertDotOp/ConvertDotToVNNI.cpp
     Canonicalize.cpp
     ConvertDotProduct.cpp
     ConvertUnsupportedOps.cpp

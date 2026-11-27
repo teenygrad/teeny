@@ -162,6 +162,10 @@ CpuBackend::CpuBackend(std::string target, bool debug)
            +[]() -> std::unique_ptr<Pass> {
              return cpu::createConvertDotToFMA();
            }},
+          {ttcpuir_convert_dot_to_vnni,
+           +[]() -> std::unique_ptr<Pass> {
+             return cpu::createConvertDotToVNNI();
+           }},
           {ttcpuir_convert_dot_generic,
            +[]() -> std::unique_ptr<Pass> {
              return cpu::createConvertDotGeneric();
@@ -312,6 +316,12 @@ LogicalResult CpuBackend::makeTTTCIR(MLIRContext &context, ModuleOp module) {
   }
   if (has("avx512f")) {
     addCpuPass(pm, CpuPass::ttcpuir_convert_dot_to_fma);
+  }
+  // int8 dots become vpdpbusd where the target has VNNI on 256-bit vectors
+  // (AVX-VNNI, or AVX512-VNNI with VL); the rest go to vector.contract.
+  if (arch == "x86_64" &&
+      (has("avxvnni") || (has("avx512vnni") && has("avx512vl")))) {
+    addCpuPass(pm, CpuPass::ttcpuir_convert_dot_to_vnni);
   }
   addCpuPass(pm, CpuPass::ttcpuir_convert_dot_generic);
 

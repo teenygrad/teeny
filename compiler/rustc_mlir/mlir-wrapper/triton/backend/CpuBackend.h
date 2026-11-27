@@ -55,6 +55,7 @@ enum CpuPass {
   ttcpuir_convert_dot_product,
   ttcpuir_convert_dot_to_amx,
   ttcpuir_convert_dot_to_fma,
+  ttcpuir_convert_dot_to_vnni,
   ttcpuir_convert_dot_generic,
   ttcpuir_convert_dot_to_nanokernel,
   ttcpuir_convert_unsupported_ops,
