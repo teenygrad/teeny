@@ -53,7 +53,6 @@ node_modules/
 # Large generated documentation
 /src/doc/
 
-# Beads local files
-.bv/
+# Local scratch files
 todo.md
 context.md
