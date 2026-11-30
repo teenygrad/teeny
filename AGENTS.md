@@ -113,52 +113,32 @@ If your change touches compiler behavior, add or update the appropriate `tests/u
 - This code uses third party libraries such as melior, you can find the melior generated dialects for MLIR in .ai/melior-dialect.rs
 - This project also uses triton, if you need to reference the triton documentation in can be found in .ai/specs/triton
 
-<!-- BEGIN BEADS INTEGRATION v:2 profile:minimal (br) -->
-## Beads Issue Tracker
+## Issue Tracking (Linear)
 
-This project uses **br (beads_rust)** for issue tracking.
+Issues are tracked in Linear: the **teeny** project of the **teenygrad** team (issue keys `TEE-<n>`), https://linear.app/artemissoft/project/teeny-606db2df5915. Agents use the Linear MCP server (`linear-server`).
 
-**Note:** `br` is non-invasive and never executes git commands. After `br sync --flush-only`, you must manually run `git add .beads/ && git commit`.
+- Use parent issues and sub-issues for epics, and Linear's blocks and related relations for dependencies.
+- File issues in the teeny project with a type label (`Feature`, `Bug` or `Task`) and any area labels that fit (`codegen`, `compiler`, `cuda`, `gluon`, `mlir`, `triton`).
+- Reference the Linear key (`TEE-123`) in branch names, commits and PRs.
 
-### Quick Reference
-
-```bash
-br ready              # Find available work
-br show <id>          # View issue details
-br update <id> --claim  # Claim work
-br close <id>         # Complete work
-```
-
-### Rules
-
-- Use `br` for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
-- Use `br` comments/labels for persistent knowledge — do NOT use MEMORY.md files
+Until 2026-11-29, issues were tracked with `br` (beads, `teenyc-xxx` IDs). The open issues were migrated to Linear, and each migrated issue's description starts with its original beads ID, so older commits that cite a beads ID can be found by searching Linear for it. The beads tracker has been removed.
 
 ## Session Completion
 
-**When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
+When ending a work session, work is not complete until it has been pushed. Before finishing:
 
-**MANDATORY WORKFLOW:**
-
-1. **File issues for remaining work** - Create issues for anything that needs follow-up
-2. **Run quality gates** (if code changed) - Tests, linters, builds
-3. **Update issue status** - Close finished work, update in-progress items
-4. **PUSH TO REMOTE** - This is MANDATORY:
+1. **File follow-up issues** in Linear for anything that still needs doing.
+2. **Run quality gates** if code changed: tests, linters, builds.
+3. **Update issue status** in Linear: close finished work, update in-progress items.
+4. **Push to the remote:**
    ```bash
    git pull --rebase
-   br sync --flush-only
-   git add .beads/
-   git commit -m "sync beads"
    git push
-   git status  # MUST show "up to date with origin"
+   git status  # must show "up to date with origin"
    ```
-5. **Clean up** - Clear stashes, prune remote branches
-6. **Verify** - All changes committed AND pushed
-7. **Hand off** - Provide context for next session
+5. **Verify** that all changes are committed and pushed, then hand off with enough context for the next session.
 
-**CRITICAL RULES:**
-- Work is NOT complete until `git push` succeeds
-- NEVER stop before pushing - that leaves work stranded locally
-- NEVER say "ready to push when you are" - YOU must push
-- If push fails, resolve and retry until it succeeds
-<!-- END BEADS INTEGRATION -->
+- Never stop before pushing; that leaves work stranded locally.
+- Don't end with "ready to push when you are": push it yourself.
+- If the push fails, resolve the problem and retry until it succeeds.
+
