@@ -21,6 +21,7 @@
 #include "TritonCompiler.h"
 #include "backend/CudaBackend.h"
 #include "backend/RiscvBackend.h"
+#include "backend/X86Backend.h"
 
 using namespace std;
 
@@ -33,6 +34,9 @@ TritonCompiler::TritonCompiler(MLIRContext *context, std::string target,
   switch (options.backend) {
   case TargetBackend_Riscv:
     backend = new RiscvBackend(target, options.data.riscv);
+    break;
+  case TargetBackend_X86:
+    backend = new X86Backend(target, options.data.x86);
     break;
   case TargetBackend_Cuda:
   default:

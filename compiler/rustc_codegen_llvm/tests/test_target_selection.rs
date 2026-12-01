@@ -239,6 +239,43 @@ fn riscv_target_feature_flag_overrides_spec_features() {
     assert!(features.iter().any(|f| f == "d"), "`-v` removed `d`: {features:?}");
 }
 
+/// Compiles the relu kernel for x86_64 with `-C target-cpu=<cpu>` and returns its assembly.
+fn x86_relu_asm(cpu: &str) -> String {
+    let src = data_file("triton_relu.rs");
+    let name = format!("x86_relu_{}", cpu.replace('-', "_"));
+    let result = try_compile(&src, "x86_64-unknown-linux-gnu", &name, &[
+        "--emit=asm",
+        "-C",
+        &format!("target-cpu={cpu}"),
+    ]);
+    assert!(result.is_ok(), "expected the x86_64 relu kernel to compile for {cpu}: {result:?}");
+    std::fs::read_to_string(format!("/tmp/kernel-{name}.asm")).expect("read compiled output")
+}
+
+#[test]
+fn x86_target_lowers_relu_kernel_to_the_cpus_vectors() {
+    // x86_64 selects TargetBackend::X86 (rustc_codegen_llvm::mlir::target::resolve), whose
+    // X86Backend expands the cpu into every feature it implies. The vector width follows:
+    // SSE's xmm at the baseline, AVX2's ymm at x86-64-v3 and AVX-512's zmm at x86-64-v4.
+    let baseline = x86_relu_asm("x86-64");
+    assert!(baseline.contains("xmm") && !baseline.contains("ymm"), "x86-64:\n{baseline}");
+    let v3 = x86_relu_asm("x86-64-v3");
+    assert!(v3.contains("ymm") && !v3.contains("zmm"), "x86-64-v3:\n{v3}");
+    let v4 = x86_relu_asm("x86-64-v4");
+    assert!(v4.contains("zmm"), "x86-64-v4:\n{v4}");
+}
+
+#[test]
+fn x86_target_rejects_an_unknown_cpu() {
+    let src = data_file("triton_relu.rs");
+    let result = try_compile(&src, "x86_64-unknown-linux-gnu", "x86_bad_cpu", &[
+        "--emit=asm",
+        "-C",
+        "target-cpu=not-a-cpu",
+    ]);
+    assert!(result.is_err(), "expected an unknown x86 cpu to be rejected");
+}
+
 /// Both backends, as `(target, name)` pairs; `name` keeps each compile's output files apart.
 const LOOP_TARGETS: [(&str, &str); 2] =
     [("riscv64-generic", "riscv"), ("nvptx64-nvidia-cuda", "cuda")];

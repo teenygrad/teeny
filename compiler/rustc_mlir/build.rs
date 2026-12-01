@@ -7,18 +7,30 @@ use cargo_metadata::MetadataCommand;
 use rustc_helper::llvm::Llvm;
 use rustc_helper::triton::Triton;
 
-/// Cross-builds SLEEF (`src/sleef`) into a static riscv64 `libsleef.a`, which RiscvBackend
-/// links into kernels so their vector math calls SLEEF's RVV functions rather than libm.
+/// The static `libsleef.a` archives [`build_sleef`] produced, one per CPU backend; `None` where
+/// it couldn't be built, and that backend lowers vector math to libm.
+#[derive(Default)]
+struct SleefLibs {
+    /// riscv64, for RiscvBackend: SLEEF's RVV functions.
+    riscv64: Option<PathBuf>,
+    /// x86_64, for X86Backend: SLEEF's SSE/AVX2/AVX-512 functions behind its dispatchers.
+    x86_64: Option<PathBuf>,
+}
+
+/// Builds SLEEF (`src/sleef`) into static archives that the CPU backends link into kernels, so
+/// their vector math calls SLEEF's vector functions rather than libm: a native one, which is
+/// X86Backend's on an x86_64 host, and a riscv64 cross-build for RiscvBackend.
 ///
 /// SLEEF generates headers with tools it builds for the host, so it is configured twice: a
-/// native build for those tools, then the riscv64 one pointing at it. The cross build uses
+/// native build for those tools (and, on x86_64, the x86_64 archive), then the riscv64 one
+/// pointing at it. The cross build uses
 /// clang (`$TEENY_SLEEF_CC`/`$TEENY_SLEEF_CXX` to override), since gcc only gained the RVV
 /// intrinsics SLEEF needs in version 14, and the riscv64 libc headers (Ubuntu's
 /// `libc6-dev-riscv64-cross`). Only the archive is built, so no riscv64 C++ library is needed.
 ///
-/// Returns `None`, after a cargo warning, when it can't be built: RiscvBackend then keeps
+/// An archive that can't be built is `None`, after a cargo warning: its backend then keeps
 /// lowering math to libm, so a host without the cross toolchain still gets a working compiler.
-fn build_sleef_riscv(root_dir: &Path) -> Option<PathBuf> {
+fn build_sleef(root_dir: &Path) -> SleefLibs {
     let source = root_dir.join("src/sleef");
     let build_dir = root_dir.join("target/build/sleef-build");
     println!("cargo:rerun-if-env-changed=TEENY_SLEEF_CC");
@@ -36,19 +48,19 @@ fn build_sleef_riscv(root_dir: &Path) -> Option<PathBuf> {
     else {
         println!(
             "cargo:warning=clang/clang++ not found on PATH (set $TEENY_SLEEF_CC/$TEENY_SLEEF_CXX); \
-             RISC-V kernels will call libm for vector math."
+             CPU kernels will call libm for vector math."
         );
-        return None;
+        return SleefLibs::default();
     };
     let (cc, cxx) = (cc.display(), cxx.display());
 
     if !source.join("CMakeLists.txt").exists() {
         println!(
             "cargo:warning=SLEEF source missing at {}: run `git submodule update --init \
-             src/sleef`. RISC-V kernels will call libm for vector math.",
+             src/sleef`. CPU kernels will call libm for vector math.",
             source.display()
         );
-        return None;
+        return SleefLibs::default();
     }
 
     let common = [
@@ -77,6 +89,8 @@ fn build_sleef_riscv(root_dir: &Path) -> Option<PathBuf> {
                     native_dir.display().to_string(),
                     format!("-DCMAKE_C_COMPILER={cc}"),
                     format!("-DCMAKE_CXX_COMPILER={cxx}"),
+                    // On x86_64 this archive is linked into kernels, which are shared libraries.
+                    "-DCMAKE_POSITION_INDEPENDENT_CODE=ON".into(),
                 ],
                 common.iter().map(|s| s.to_string()).collect(),
             ]
@@ -121,12 +135,13 @@ fn build_sleef_riscv(root_dir: &Path) -> Option<PathBuf> {
         ),
     ];
 
-    for (step, args) in &steps {
+    let mut libs = SleefLibs::default();
+    for (i, (step, args)) in steps.iter().enumerate() {
         let output = match Command::new("cmake").args(args).env("DESTDIR", "").output() {
             Ok(output) => output,
             Err(e) => {
                 println!("cargo:warning=SLEEF {step} could not run cmake: {e}");
-                return None;
+                return libs;
             }
         };
         if !output.status.success() {
@@ -134,24 +149,34 @@ fn build_sleef_riscv(root_dir: &Path) -> Option<PathBuf> {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let tail: Vec<&str> = stdout.lines().chain(stderr.lines()).rev().take(10).collect();
             println!(
-                "cargo:warning=SLEEF {step} failed ({}); RISC-V kernels will call libm for \
-                 vector math. Last output:",
+                "cargo:warning=SLEEF {step} failed ({}); kernels without a SLEEF build will \
+                 call libm for vector math. Last output:",
                 output.status
             );
             for line in tail.iter().rev() {
                 println!("cargo:warning=  {line}");
             }
-            return None;
+            return libs;
+        }
+        // The native build is done: on an x86_64 host its archive is X86Backend's.
+        if i == 1 && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            libs.x86_64 = existing(native_dir.join("lib/libsleef.a"));
         }
     }
 
-    let lib = riscv_dir.join("lib/libsleef.a");
-    if !lib.exists() {
-        println!("cargo:warning=SLEEF built, but {} is missing", lib.display());
-        return None;
-    }
+    libs.riscv64 = existing(riscv_dir.join("lib/libsleef.a"));
     println!("cargo:rerun-if-changed={}", source.join("src").display());
-    Some(lib)
+    libs
+}
+
+/// `lib`, if the build produced it.
+fn existing(lib: PathBuf) -> Option<PathBuf> {
+    if lib.exists() {
+        Some(lib)
+    } else {
+        println!("cargo:warning=SLEEF built, but {} is missing", lib.display());
+        None
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -182,7 +207,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         panic!("Failed to create mlir-wrapper build directory {:?}: {}", mlir_wrapper_build_dir, e);
     }
 
-    let sleef_riscv_lib = build_sleef_riscv(&root_dir);
+    let sleef = build_sleef(&root_dir);
 
     // Configure cmake build
     let mut config = cmake::Config::new(&wrapper_dir);
@@ -205,7 +230,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Always defined, so a build without SLEEF overrides a path cached by an earlier one.
         .define(
             "TEENY_SLEEF_RISCV_LIB",
-            sleef_riscv_lib.as_ref().map(|lib| lib.display().to_string()).unwrap_or_default(),
+            sleef.riscv64.as_ref().map(|lib| lib.display().to_string()).unwrap_or_default(),
+        )
+        .define(
+            "TEENY_SLEEF_X86_64_LIB",
+            sleef.x86_64.as_ref().map(|lib| lib.display().to_string()).unwrap_or_default(),
         );
 
     let dst = config.build();
