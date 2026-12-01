@@ -70,6 +70,9 @@ protected:
   /// finds the library makeBIN links them from; libm otherwise.
   virtual bool useVecLib(const std::set<std::string> &features) const override;
 
+  /// 128 bits with V, more with a Zvl<N>b feature, and 0 without V.
+  virtual unsigned rvvMinVlen() const override;
+
   /// Uses a real, generic LLVM cpu name matching the triple's width rather
   /// than `m_cpu` -- see the comment in the .cpp for why forwarding that
   /// Triton-side chip identifier directly would abort the process instead of

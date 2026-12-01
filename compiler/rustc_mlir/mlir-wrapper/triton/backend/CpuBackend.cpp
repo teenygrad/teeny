@@ -261,8 +261,8 @@ LogicalResult CpuBackend::makeTTCIR(MLIRContext &context, ModuleOp module) {
   addCpuPass(pm, CpuPass::ttcpuir_convert_ptr_ops);
   addCpuPass(pm, CpuPass::ttcpuir_convert_elementwise_ops);
   // tt.gather becomes one vrgather.vv when the target has RVV, sized for the
-  // target's minimum VLEN; the intrinsic is RISC-V's own, so every other target
-  // takes the portable lowering.
+  // target's minimum VLEN, which RiscvBackend reports; every other target
+  // reports 0 and takes the portable lowering.
   addCpuPass(pm, CpuPass::ttcpuir_convert_elem_manip_ops, rvvMinVlen());
   addCpuPass(pm, CpuPass::ttcpuir_convert_dot_op);
   addCpuPass(pm, CpuPass::ttcpuir_convert_histogram_op);
@@ -433,23 +433,6 @@ std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass) {
 
   pm.addPass(pass_fn->second());
   return std::nullopt;
-}
-
-unsigned CpuBackend::rvvMinVlen() const {
-  if (!llvm::StringRef(getTargetArch()).starts_with("riscv"))
-    return 0;
-  const std::set<std::string> features = getTargetFeatures();
-  if (features.count("v") == 0)
-    return 0;
-  // V implies Zvl128b; a Zvl<N>b feature raises the guarantee to N bits.
-  unsigned vlen = 128;
-  for (const std::string &feature : features) {
-    llvm::StringRef f(feature);
-    unsigned bits = 0;
-    if (f.consume_front("zvl") && f.consume_back("b") && !f.getAsInteger(10, bits))
-      vlen = std::max(vlen, bits);
-  }
-  return vlen;
 }
 
 std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,

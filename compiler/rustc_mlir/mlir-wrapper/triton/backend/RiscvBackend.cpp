@@ -326,6 +326,22 @@ bool RiscvBackend::useVecLib(const std::set<std::string> &features) const {
   return features.count("v") != 0 && !findSleef().empty();
 }
 
+unsigned RiscvBackend::rvvMinVlen() const {
+  const std::set<std::string> features = getTargetFeatures();
+  if (features.count("v") == 0)
+    return 0;
+  // V implies Zvl128b; a Zvl<N>b feature raises the guarantee to N bits.
+  unsigned vlen = 128;
+  for (const std::string &feature : features) {
+    llvm::StringRef f(feature);
+    unsigned bits = 0;
+    if (f.consume_front("zvl") && f.consume_back("b") &&
+        !f.getAsInteger(10, bits))
+      vlen = std::max(vlen, bits);
+  }
+  return vlen;
+}
+
 std::unique_ptr<llvm::TargetMachine> RiscvBackend::createTargetMachine() {
   initializeLLVMTargets();
 
