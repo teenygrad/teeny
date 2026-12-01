@@ -6,6 +6,7 @@
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/Index/IR/IndexDialect.h"
 #include "mlir/Dialect/Index/IR/IndexOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Pass/Pass.h"
@@ -19,8 +20,10 @@
 
 namespace mlir {
 namespace triton {
+namespace cpu {
 #define GEN_PASS_DEF_CONVERTELEMMANIPOPS
 #include "cpu/include/TritonToTritonCPU/Passes.h.inc"
+} // namespace cpu
 } // namespace triton
 } // namespace mlir
 
@@ -40,9 +43,14 @@ public:
     addLegalDialect<math::MathDialect>();
     addLegalDialect<TritonDialect>();
     addLegalDialect<TritonCPUDialect>();
+    // The RVV gather lowering calls an LLVM intrinsic directly, and the
+    // portable one goes through a stack buffer.
+    addLegalDialect<LLVM::LLVMDialect>();
+    addLegalDialect<memref::MemRefDialect>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
 
     addIllegalOp<triton::BroadcastOp>();
+    addIllegalOp<triton::GatherOp>();
     addIllegalOp<triton::ExpandDimsOp>();
     addIllegalOp<triton::ReshapeOp>();
     addIllegalOp<triton::TransOp>();
@@ -196,11 +204,134 @@ struct SplitOpConversion : public OpConversionPattern<triton::SplitOp> {
   }
 };
 
+// `tt.gather` along the only axis of a 1-D tensor: out[i] = src[indices[i]].
+//
+// Kernels use it as a small lookup table indexed per lane -- NVFP4's sixteen
+// E2M1 values, for one -- so the result must stay in registers. With RVV that is
+// one `vrgather.vv`. Generic MLIR has no dynamic in-register permute, so the RVV
+// path calls the intrinsic, which exists only on scalable vectors: both operands
+// are placed in the low lanes of a scalable vector large enough to hold them at
+// any VLEN, and `vl` limits the instruction to the lanes the result needs.
+//
+// Elsewhere the table goes through a stack buffer and a `vector.gather`, which is
+// correct on every target but is a memory gather.
+struct GatherOpConversion : public OpConversionPattern<triton::GatherOp> {
+  GatherOpConversion(const TypeConverter &typeConverter, MLIRContext *context,
+                     unsigned rvvMinVlen)
+      : OpConversionPattern(typeConverter, context), rvvMinVlen(rvvMinVlen) {}
+
+  LogicalResult
+  matchAndRewrite(triton::GatherOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value src = rewriter.getRemappedValue(op.getSrc());
+    Value indices = rewriter.getRemappedValue(op.getIndices());
+    auto srcTy = cast<VectorType>(src.getType());
+    auto idxTy = cast<VectorType>(indices.getType());
+    auto resTy =
+        cast<VectorType>(getTypeConverter()->convertType(op.getType()));
+    if (srcTy.getRank() != 1 || idxTy.getRank() != 1)
+      return rewriter.notifyMatchFailure(
+          op, "only 1-D tt.gather is lowered for CPU targets");
+
+    if (rvvMinVlen != 0) {
+      if (Value result = lowerToVrgather(op.getLoc(), src, indices, resTy,
+                                         rewriter)) {
+        rewriter.replaceOp(op, result);
+        return success();
+      }
+    }
+    rewriter.replaceOp(op, lowerThroughMemory(op.getLoc(), src, indices,
+                                              resTy, rewriter));
+    return success();
+  }
+
+private:
+  Value lowerToVrgather(Location loc, Value src, Value indices,
+                        VectorType resTy,
+                        ConversionPatternRewriter &rewriter) const {
+    auto srcTy = cast<VectorType>(src.getType());
+    auto idxTy = cast<VectorType>(indices.getType());
+    Type elemTy = srcTy.getElementType();
+    if (!elemTy.isIntOrFloat())
+      return {};
+    const unsigned width = elemTy.getIntOrFloatBitWidth();
+    if (width < 8 || width > 64)
+      return {};
+
+    // <vscale x M x T> holds M * VLEN / 64 elements, and VLEN is at least
+    // rvvMinVlen, so M is sized for that VLEN: sizing for VLEN=64 would ask for
+    // eight times the registers on a VLEN=512 target and refuse tables that
+    // fit. 64/width is LMUL=1; past LMUL=8 there is no register group.
+    const int64_t lanes =
+        std::max(srcTy.getNumElements(), idxTy.getNumElements());
+    const int64_t vscaleMin = std::max<int64_t>(1, rvvMinVlen / 64);
+    const int64_t minElems = std::max<int64_t>(
+        64 / width, llvm::PowerOf2Ceil(llvm::divideCeil(lanes, vscaleMin)));
+    if (minElems * width > 64 * 8)
+      return {};
+
+    // vrgather.vv takes indices as wide as the data, so a 16-entry i8 table
+    // is indexed by i8. The table is at most 512 elements. An index past its
+    // end reads an unspecified lane rather than faulting, as tt.gather leaves
+    // out-of-range indices undefined.
+    auto intTy = rewriter.getIntegerType(width);
+    auto fixedIdxTy = VectorType::get(idxTy.getShape(), intTy);
+    const unsigned idxWidth = idxTy.getElementType().getIntOrFloatBitWidth();
+    if (idxWidth > width)
+      indices = arith::TruncIOp::create(rewriter, loc, fixedIdxTy, indices);
+    else if (idxWidth < width)
+      indices = arith::ExtUIOp::create(rewriter, loc, fixedIdxTy, indices);
+
+    auto scalableTy = VectorType::get({minElems}, elemTy, {true});
+    auto scalableIdxTy = VectorType::get({minElems}, intTy, {true});
+    // Poison, not zeros, for every lane nothing reads: the lanes past the
+    // fixed vectors and the instruction's passthrough. With a defined value
+    // there LLVM must keep the tail undisturbed, which costs a whole register
+    // group copy before every vrgather and every index computation.
+    Value poison = LLVM::PoisonOp::create(rewriter, loc, scalableTy);
+    Value poisonIdx = LLVM::PoisonOp::create(rewriter, loc, scalableIdxTy);
+    Value table =
+        vector::ScalableInsertOp::create(rewriter, loc, src, poison, 0);
+    Value lanesIdx =
+        vector::ScalableInsertOp::create(rewriter, loc, indices, poisonIdx, 0);
+    Value vl = arith::ConstantIntOp::create(rewriter, loc,
+                                            idxTy.getNumElements(), 64);
+    auto gathered = LLVM::CallIntrinsicOp::create(
+        rewriter, loc, scalableTy,
+        rewriter.getStringAttr("llvm.riscv.vrgather.vv"),
+        ValueRange{poison, table, lanesIdx, vl});
+    return vector::ScalableExtractOp::create(rewriter, loc, resTy,
+                                             gathered.getResult(0), 0);
+  }
+
+  Value lowerThroughMemory(Location loc, Value src, Value indices,
+                           VectorType resTy,
+                           ConversionPatternRewriter &rewriter) const {
+    auto srcTy = cast<VectorType>(src.getType());
+    auto bufTy = MemRefType::get(srcTy.getShape(), srcTy.getElementType());
+    Value buf = memref::AllocaOp::create(rewriter, loc, bufTy);
+    Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
+    vector::StoreOp::create(rewriter, loc, src, buf, ValueRange{c0});
+    auto maskTy = VectorType::get(resTy.getShape(), rewriter.getI1Type());
+    Value mask = arith::ConstantOp::create(
+        rewriter, loc, maskTy, DenseElementsAttr::get(maskTy, true));
+    Value passThru = arith::ConstantOp::create(rewriter, loc, resTy,
+                                               rewriter.getZeroAttr(resTy));
+    return vector::GatherOp::create(rewriter, loc, resTy, buf,
+                                    ValueRange{c0}, indices, mask, passThru);
+  }
+
+  unsigned rvvMinVlen;
+};
+
 struct ConvertElemManipOps
-    : public triton::impl::ConvertElemManipOpsBase<ConvertElemManipOps> {
+    : public cpu::impl::ConvertElemManipOpsBase<ConvertElemManipOps> {
   using ConvertElemManipOpsBase::ConvertElemManipOpsBase;
 
   ConvertElemManipOps() : ConvertElemManipOpsBase() {}
+  ConvertElemManipOps(unsigned rvvMinVlen) : ConvertElemManipOpsBase() {
+    this->rvvMinVlen = rvvMinVlen;
+  }
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
@@ -218,6 +349,7 @@ struct ConvertElemManipOps
     patterns.add<JoinOpConversion>(typeConverter, context);
     patterns.add<CatOpConversion>(typeConverter, context);
     patterns.add<SplitOpConversion>(typeConverter, context);
+    patterns.add<GatherOpConversion>(typeConverter, context, rvvMinVlen);
 
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
       return signalPassFailure();
@@ -232,6 +364,11 @@ namespace cpu {
 
 std::unique_ptr<OperationPass<ModuleOp>> createConvertElemManipOps() {
   return std::make_unique<ConvertElemManipOps>();
+}
+
+std::unique_ptr<OperationPass<ModuleOp>>
+createConvertElemManipOps(unsigned rvvMinVlen) {
+  return std::make_unique<ConvertElemManipOps>(rvvMinVlen);
 }
 
 } // namespace cpu

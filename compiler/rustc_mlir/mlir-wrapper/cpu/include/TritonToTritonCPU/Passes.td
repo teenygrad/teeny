@@ -46,9 +46,15 @@ def ConvertElemManipOps : Pass<"triton-cpu-convert-elem-manip-ops", "mlir::Modul
     let description = [{
 
     }];
+    let options = [
+        Option<"rvvMinVlen", "rvv-min-vlen",
+               "unsigned", /*default*/"0",
+               "The target's minimum RVV VLEN in bits, which sizes tt.gather's vrgather.vv; 0 for no RVV, which takes a stack-buffer gather.">
+    ];
     let constructor = "mlir::triton::cpu::createConvertElemManipOps()";
 
     let dependentDialects = ["mlir::arith::ArithDialect",
+                             "mlir::LLVM::LLVMDialect",
                              "mlir::memref::MemRefDialect",
                              "mlir::vector::VectorDialect",
                              "mlir::triton::TritonDialect",

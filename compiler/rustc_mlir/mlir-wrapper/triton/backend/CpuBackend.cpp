@@ -260,7 +260,10 @@ LogicalResult CpuBackend::makeTTCIR(MLIRContext &context, ModuleOp module) {
              /*useGatherScatter=*/true, kAssumeInBounds);
   addCpuPass(pm, CpuPass::ttcpuir_convert_ptr_ops);
   addCpuPass(pm, CpuPass::ttcpuir_convert_elementwise_ops);
-  addCpuPass(pm, CpuPass::ttcpuir_convert_elem_manip_ops);
+  // tt.gather becomes one vrgather.vv when the target has RVV, sized for the
+  // target's minimum VLEN, which RiscvBackend reports; every other target
+  // reports 0 and takes the portable lowering.
+  addCpuPass(pm, CpuPass::ttcpuir_convert_elem_manip_ops, rvvMinVlen());
   addCpuPass(pm, CpuPass::ttcpuir_convert_dot_op);
   addCpuPass(pm, CpuPass::ttcpuir_convert_histogram_op);
   addCpuPass(pm, CpuPass::ttcpuir_convert_reduction_op,
@@ -429,6 +432,23 @@ std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass) {
   }
 
   pm.addPass(pass_fn->second());
+  return std::nullopt;
+}
+
+std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,
+                                            unsigned arg0) {
+  m_last_error = std::nullopt;
+  m_last_error_string = "";
+
+  switch (pass) {
+  case CpuPass::ttcpuir_convert_elem_manip_ops:
+    pm.addPass(cpu::createConvertElemManipOps(arg0));
+    break;
+
+  default:
+    return invalidCpuPass();
+  }
+
   return std::nullopt;
 }
 
