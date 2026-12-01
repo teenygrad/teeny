@@ -147,9 +147,11 @@ protected:
                                   unsigned arg0);
 
   /// The minimum VLEN, in bits, the target's RVV guarantees, which sizes
-  /// tt.gather's vrgather.vv lowering. 0, the default, means no RVV: the
-  /// gather then takes the portable stack-buffer lowering.
-  virtual unsigned rvvMinVlen() const { return 0; }
+  /// tt.gather's vrgather.vv lowering. A target without RVV returns 0, and the
+  /// gather then takes the portable stack-buffer lowering. Pure, like the other
+  /// target hooks, so a new target has to decide rather than silently get the
+  /// memory gather.
+  virtual unsigned rvvMinVlen() const = 0;
 
   std::optional<Error> addCpuPass(PassManager &pm, CpuPass pass, bool arg0,
                                   bool arg1);
