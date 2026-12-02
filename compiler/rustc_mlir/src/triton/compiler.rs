@@ -196,6 +196,35 @@ module {
         compiler.get_asm().filter(|asm| !asm.is_empty()).map(str::to_owned)
     }
 
+    /// Compiles `GATHER_I8_TABLE` for x86_64 with `cpu` and returns the assembly. As for
+    /// [`riscv_asm`], linking needs a sysroot a unit test lacks, so the result isn't checked.
+    fn x86_asm(cpu: &str) -> Option<String> {
+        let context = create_test_context();
+        load_triton_dialect(&context);
+        let module = Module::parse(&context, GATHER_I8_TABLE).expect("valid TTIR");
+
+        let cpu = CString::new(cpu).unwrap();
+        let mut options = CompileOptions::default_x86();
+        // Safety: default_x86() selects the x86 variant of the union, and `cpu` outlives the
+        // compiler that reads it.
+        unsafe {
+            options.data.x86.cpu = cpu.as_ptr();
+        }
+        let mut compiler = TritonCompiler::new(context.to_raw(), "x86", &options)?;
+        let _linked = compiler.compile(module.to_raw());
+        compiler.get_asm().filter(|asm| !asm.is_empty()).map(str::to_owned)
+    }
+
+    #[test]
+    fn gather_compiles_for_x86_vector_levels() {
+        // No RVV, so tt.gather takes the portable lowering through memory, which AVX2 and
+        // AVX-512 have gather instructions for.
+        for cpu in ["x86-64", "x86-64-v3", "x86-64-v4"] {
+            let asm = x86_asm(cpu).unwrap_or_else(|| panic!("tt.gather compiles for {cpu}"));
+            assert!(!asm.contains("vrgather"), "RVV code for {cpu}:\n{asm}");
+        }
+    }
+
     #[test]
     fn gather_lowers_to_vrgather_with_rvv() {
         let asm = riscv_asm("+m,+a,+f,+d,+c,+v").expect("tt.gather compiles for RVV");

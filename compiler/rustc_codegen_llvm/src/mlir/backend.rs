@@ -612,6 +612,12 @@ impl CodegenBackend for MlirCodegenBackend {
                              an LLVM -mcpu value\n",
                         );
                     }
+                    Arch::X86_64 => {
+                        out.push_str(
+                            "  an LLVM x86 cpu name, e.g. x86-64-v2, x86-64-v3 (AVX2), \
+                             x86-64-v4 (AVX-512), znver4, sapphirerapids (AMX), or native\n",
+                        );
+                    }
                     other => {
                         out.push_str(&format!(
                             "  (unsupported target architecture `{}` for the `mlir` backend)\n",

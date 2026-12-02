@@ -73,6 +73,7 @@ pub enum TargetBackend {
     Cuda = 0,
     Rocm = 1,
     Riscv = 2,
+    X86 = 3,
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +215,34 @@ impl Default for RiscvCompileOptions {
     }
 }
 
+/// FFI-safe compilation options for the x86_64 backend.
+/// Mirrors `X86CompileOptions` in `X86Backend.h`.
+///
+/// `target_triple` selects the LLVM target (NULL: `x86_64-unknown-linux-gnu`),
+/// `cpu` is an LLVM cpu name such as `x86-64-v3` or `znver4` (NULL: `x86-64`),
+/// and `features` an LLVM target-feature string. The backend expands the cpu
+/// and features into every feature they imply, which choose its vector
+/// lowerings (see `X86Backend.h`).
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct X86CompileOptions {
+    pub target_triple: *const c_char, // NULL = backend default
+    pub cpu: *const c_char,           // NULL = backend default
+    pub features: *const c_char,      // NULL = backend default
+    pub debug: bool,
+}
+
+impl Default for X86CompileOptions {
+    fn default() -> Self {
+        Self {
+            target_triple: std::ptr::null(),
+            cpu: std::ptr::null(),
+            features: std::ptr::null(),
+            debug: false,
+        }
+    }
+}
+
 /// Union of all per-backend option structs.  Only the member corresponding to
 /// `CompileOptions::backend` may be read.
 ///
@@ -225,6 +254,7 @@ impl Default for RiscvCompileOptions {
 pub union CompileOptionsData {
     pub cuda: CudaCompileOptions,
     pub riscv: RiscvCompileOptions,
+    pub x86: X86CompileOptions,
     // pub rocm:  RocmCompileOptions,  // reserved for future use
 }
 
@@ -248,14 +278,18 @@ impl CompileOptions {
     }
 
     /// Returns a `CompileOptions` populated with default RISC-V settings.
-    ///
-    /// The RISC-V backend is currently a stub (see `RiscvBackend.h`): every
-    /// codegen stage returns `Error::NotImplemented`, so this is only useful
-    /// for exercising the FFI plumbing today.
     pub fn default_riscv() -> Self {
         Self {
             backend: TargetBackend::Riscv,
             data: CompileOptionsData { riscv: RiscvCompileOptions::default() },
+        }
+    }
+
+    /// Returns a `CompileOptions` populated with default x86_64 settings.
+    pub fn default_x86() -> Self {
+        Self {
+            backend: TargetBackend::X86,
+            data: CompileOptionsData { x86: X86CompileOptions::default() },
         }
     }
 }
@@ -271,6 +305,7 @@ mod tests {
         assert_eq!(TargetBackend::Cuda as u32, 0);
         assert_eq!(TargetBackend::Rocm as u32, 1);
         assert_eq!(TargetBackend::Riscv as u32, 2);
+        assert_eq!(TargetBackend::X86 as u32, 3);
     }
 
     #[test]

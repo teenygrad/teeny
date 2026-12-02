@@ -77,7 +77,9 @@ set(WRAPPER_SOURCES
     triton/backend/Backend.cpp
     triton/backend/CudaBackend.cpp
     triton/backend/CpuBackend.cpp
+    triton/backend/ElfCpuBackend.cpp
     triton/backend/RiscvBackend.cpp
+    triton/backend/X86Backend.cpp
     triton/backend/UpliftWhileToFor.cpp
 )
 
@@ -99,6 +101,13 @@ if(TEENY_SLEEF_RISCV_LIB)
     # dependency scan can't see.
     set_source_files_properties(triton/backend/RiscvBackend.cpp PROPERTIES
         OBJECT_DEPENDS "${TEENY_SLEEF_RISCV_LIB}")
+endif()
+
+# x86_64 libsleef.a, X86Backend's: the native SLEEF build on an x86_64 host.
+if(TEENY_SLEEF_X86_64_LIB)
+    set_source_files_properties(triton/backend/X86Backend.cpp PROPERTIES
+        COMPILE_DEFINITIONS TEENY_SLEEF_X86_64_LIB="${TEENY_SLEEF_X86_64_LIB}"
+        OBJECT_DEPENDS "${TEENY_SLEEF_X86_64_LIB}")
 endif()
 
 # CpuBackend.cpp includes the TritonCPU passes' tablegen'd headers, which the
