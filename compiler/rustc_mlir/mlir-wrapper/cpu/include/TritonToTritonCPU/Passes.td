@@ -49,7 +49,10 @@ def ConvertElemManipOps : Pass<"triton-cpu-convert-elem-manip-ops", "mlir::Modul
     let options = [
         Option<"rvvMinVlen", "rvv-min-vlen",
                "unsigned", /*default*/"0",
-               "The target's minimum RVV VLEN in bits, which sizes tt.gather's vrgather.vv; 0 for no RVV, which takes a stack-buffer gather.">
+               "The target's minimum RVV VLEN in bits, which sizes tt.gather's vrgather.vv; 0 for no RVV, which takes a stack-buffer gather.">,
+        Option<"x86ShuffleBits", "x86-shuffle-bits",
+               "unsigned", /*default*/"0",
+               "Width in bits of the x86 in-register shuffles tt.gather may use: 256 with AVX2 (vpshufb ymm, vpermd/vpermps), 128 with SSSE3 (pshufb), 0 for none.">
     ];
     let constructor = "mlir::triton::cpu::createConvertElemManipOps()";
 

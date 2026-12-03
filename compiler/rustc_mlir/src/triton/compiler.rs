@@ -171,6 +171,25 @@ module {
 }
 "#;
 
+    /// `y = x * y + y` on f32.
+    const MUL_ADD: &str = r#"
+module {
+  tt.func public @mul_add(%xp: !tt.ptr<f32>, %yp: !tt.ptr<f32>) {
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %xs = tt.splat %xp : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %xa = tt.addptr %xs, %r : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %x = tt.load %xa : tensor<16x!tt.ptr<f32>>
+    %ys = tt.splat %yp : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %ya = tt.addptr %ys, %r : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %y = tt.load %ya : tensor<16x!tt.ptr<f32>>
+    %m = arith.mulf %x, %y : tensor<16xf32>
+    %z = arith.addf %m, %y : tensor<16xf32>
+    tt.store %ya, %z : tensor<16x!tt.ptr<f32>>
+    tt.return
+  }
+}
+"#;
+
     /// Compiles `GATHER_I8_TABLE` for riscv64 with `features` and returns the
     /// assembly, or `None` if no assembly was produced.
     ///
@@ -196,33 +215,146 @@ module {
         compiler.get_asm().filter(|asm| !asm.is_empty()).map(str::to_owned)
     }
 
-    /// Compiles `GATHER_I8_TABLE` for x86_64 with `cpu` and returns the assembly. As for
+    /// [`x86_asm_with_features`] with only the features `cpu` has.
+    fn x86_asm(ttir: &str, cpu: &str) -> Option<String> {
+        x86_asm_with_features(ttir, cpu, "")
+    }
+
+    /// Compiles `ttir` for x86_64 with `cpu` and `features` and returns the assembly. As for
     /// [`riscv_asm`], linking needs a sysroot a unit test lacks, so the result isn't checked.
-    fn x86_asm(cpu: &str) -> Option<String> {
+    fn x86_asm_with_features(ttir: &str, cpu: &str, features: &str) -> Option<String> {
         let context = create_test_context();
         load_triton_dialect(&context);
-        let module = Module::parse(&context, GATHER_I8_TABLE).expect("valid TTIR");
+        let module = Module::parse(&context, ttir).expect("valid TTIR");
 
         let cpu = CString::new(cpu).unwrap();
+        let features = CString::new(features).unwrap();
         let mut options = CompileOptions::default_x86();
-        // Safety: default_x86() selects the x86 variant of the union, and `cpu` outlives the
-        // compiler that reads it.
+        // Safety: default_x86() selects the x86 variant of the union, and `cpu` and `features`
+        // outlive the compiler that reads them.
         unsafe {
             options.data.x86.cpu = cpu.as_ptr();
+            options.data.x86.features = features.as_ptr();
         }
         let mut compiler = TritonCompiler::new(context.to_raw(), "x86", &options)?;
         let _linked = compiler.compile(module.to_raw());
         compiler.get_asm().filter(|asm| !asm.is_empty()).map(str::to_owned)
     }
 
+    /// How a dot kernel's `K x 16` right operand is made from its 1-D load.
+    #[derive(Clone, Copy, Debug)]
+    enum Weights {
+        /// Loaded as `[K, N]`.
+        ColumnsInterleaved,
+        /// Loaded as `[N, K]` and transposed.
+        Transposed,
+        /// Loaded as `[K / 4, N, 4]`, transposed and reshaped.
+        Packed,
+    }
+
+    /// `c[2, 16] = a[2, k] . b[k, 16]` on i8 operands with an i32 result.
+    fn int8_dot(k: usize, weights: Weights) -> String {
+        let (bn, an) = (k * 16, k * 2);
+        let b = match weights {
+            Weights::ColumnsInterleaved => {
+                format!("%b = tt.reshape %b1 : tensor<{bn}xi8> -> tensor<{k}x16xi8>")
+            }
+            Weights::Transposed => format!(
+                "%b2 = tt.reshape %b1 : tensor<{bn}xi8> -> tensor<16x{k}xi8>
+    %b = tt.trans %b2 {{order = array<i32: 1, 0>}} : tensor<16x{k}xi8> -> tensor<{k}x16xi8>"
+            ),
+            Weights::Packed => format!(
+                "%b2 = tt.reshape %b1 : tensor<{bn}xi8> -> tensor<{q}x16x4xi8>
+    %b3 = tt.trans %b2 {{order = array<i32: 0, 2, 1>}} : tensor<{q}x16x4xi8> -> tensor<{q}x4x16xi8>
+    %b = tt.reshape %b3 : tensor<{q}x4x16xi8> -> tensor<{k}x16xi8>",
+                q = k / 4
+            ),
+        };
+        format!(
+            r#"
+module {{
+  tt.func public @int8_dot(%ap: !tt.ptr<i8>, %bp: !tt.ptr<i8>, %cp: !tt.ptr<i32>) {{
+    %ar = tt.make_range {{end = {an} : i32, start = 0 : i32}} : tensor<{an}xi32>
+    %as = tt.splat %ap : !tt.ptr<i8> -> tensor<{an}x!tt.ptr<i8>>
+    %aa = tt.addptr %as, %ar : tensor<{an}x!tt.ptr<i8>>, tensor<{an}xi32>
+    %a1 = tt.load %aa : tensor<{an}x!tt.ptr<i8>>
+    %a = tt.reshape %a1 : tensor<{an}xi8> -> tensor<2x{k}xi8>
+    %br = tt.make_range {{end = {bn} : i32, start = 0 : i32}} : tensor<{bn}xi32>
+    %bs = tt.splat %bp : !tt.ptr<i8> -> tensor<{bn}x!tt.ptr<i8>>
+    %ba = tt.addptr %bs, %br : tensor<{bn}x!tt.ptr<i8>>, tensor<{bn}xi32>
+    %b1 = tt.load %ba : tensor<{bn}x!tt.ptr<i8>>
+    {b}
+    %cr = tt.make_range {{end = 32 : i32, start = 0 : i32}} : tensor<32xi32>
+    %cs = tt.splat %cp : !tt.ptr<i32> -> tensor<32x!tt.ptr<i32>>
+    %ca = tt.addptr %cs, %cr : tensor<32x!tt.ptr<i32>>, tensor<32xi32>
+    %c1 = tt.load %ca : tensor<32x!tt.ptr<i32>>
+    %c = tt.reshape %c1 : tensor<32xi32> -> tensor<2x16xi32>
+    %d = tt.dot %a, %b, %c : tensor<2x{k}xi8> * tensor<{k}x16xi8> -> tensor<2x16xi32>
+    %d1 = tt.reshape %d : tensor<2x16xi32> -> tensor<32xi32>
+    tt.store %ca, %d1 : tensor<32x!tt.ptr<i32>>
+    tt.return
+  }}
+}}
+"#
+        )
+    }
+
     #[test]
-    fn gather_compiles_for_x86_vector_levels() {
-        // No RVV, so tt.gather takes the portable lowering through memory, which AVX2 and
-        // AVX-512 have gather instructions for.
-        for cpu in ["x86-64", "x86-64-v3", "x86-64-v4"] {
-            let asm = x86_asm(cpu).unwrap_or_else(|| panic!("tt.gather compiles for {cpu}"));
-            assert!(!asm.contains("vrgather"), "RVV code for {cpu}:\n{asm}");
+    fn gather_lowers_to_pshufb_with_ssse3() {
+        for cpu in ["x86-64-v2", "x86-64-v3", "x86-64-v4"] {
+            let asm = x86_asm(GATHER_I8_TABLE, cpu)
+                .unwrap_or_else(|| panic!("tt.gather compiles for {cpu}"));
+            // `pshufb` also matches its VEX form, `vpshufb`. Narrowing the indices can use
+            // one too, so the index-by-index byte inserts of the portable lowering must also
+            // be gone.
+            assert!(asm.contains("pshufb"), "expected pshufb for {cpu}:\n{asm}");
+            assert!(!asm.contains("pinsrb"), "bytes gathered one by one for {cpu}:\n{asm}");
         }
+    }
+
+    #[test]
+    fn gather_compiles_without_ssse3() {
+        let asm = x86_asm(GATHER_I8_TABLE, "x86-64").expect("tt.gather compiles for x86-64");
+        assert!(!asm.contains("pshufb"), "pshufb without SSSE3:\n{asm}");
+    }
+
+    #[test]
+    fn gather_of_8_bit_floats_compiles_for_x86() {
+        // The byte shuffles take i8 vectors only.
+        let ttir = GATHER_I8_TABLE
+            .replace("!tt.ptr<i8>", "!tt.ptr<f8E4M3FN>")
+            .replace("tensor<16xi8>", "tensor<16xf8E4M3FN>");
+        for cpu in ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"] {
+            assert!(x86_asm(&ttir, cpu).is_some(), "f8 tt.gather compiles for {cpu}");
+        }
+    }
+
+    #[test]
+    fn int8_dot_lowers_to_vpdpbusd_with_vnni() {
+        // AVX-VNNI alone, AVX512-VNNI with VL, and both.
+        for cpu in ["alderlake", "znver4", "znver5"] {
+            for weights in [Weights::ColumnsInterleaved, Weights::Transposed, Weights::Packed] {
+                let asm = x86_asm(&int8_dot(8, weights), cpu)
+                    .unwrap_or_else(|| panic!("{weights:?} dot compiles for {cpu}"));
+                assert!(asm.contains("vpdpbusd"), "{weights:?} for {cpu}:\n{asm}");
+            }
+        }
+    }
+
+    #[test]
+    fn int8_dot_compiles_without_vnni() {
+        for cpu in ["x86-64", "x86-64-v3", "x86-64-v4"] {
+            let asm = x86_asm(&int8_dot(8, Weights::Transposed), cpu)
+                .unwrap_or_else(|| panic!("int8 dot compiles for {cpu}"));
+            assert!(!asm.contains("vpdpbusd"), "vpdpbusd without VNNI for {cpu}:\n{asm}");
+        }
+    }
+
+    #[test]
+    fn int8_dot_with_a_partial_chunk_compiles_with_vnni() {
+        // K = 2 is not a whole number of vpdpbusd's four-byte groups, so it takes the
+        // generic lowering.
+        assert!(x86_asm(&int8_dot(2, Weights::Transposed), "alderlake").is_some());
     }
 
     #[test]
@@ -238,5 +370,45 @@ module {
     fn gather_compiles_without_rvv() {
         let asm = riscv_asm("+m,+a,+f,+d,+c").expect("tt.gather compiles without RVV");
         assert!(!asm.contains("vrgather"), "vrgather without the V extension:\n{asm}");
+    }
+
+    #[test]
+    fn x86_features_turned_off_stay_off() {
+        // The cpu name implies the feature, so codegen has to be told it is off as well.
+        let on = x86_asm(GATHER_I8_TABLE, "x86-64-v3").expect("tt.gather compiles for x86-64-v3");
+        assert!(on.contains("%ymm"), "expected AVX code in:\n{on}");
+        let off = x86_asm_with_features(GATHER_I8_TABLE, "x86-64-v3", "-avx")
+            .expect("tt.gather compiles without AVX");
+        assert!(!off.contains("%ymm") && !off.contains("vmov"), "AVX code despite -avx:\n{off}");
+
+        // Turning a feature off leaves the cpu's others alone.
+        let no_f16c = x86_asm_with_features(GATHER_I8_TABLE, "x86-64-v3", "-f16c")
+            .expect("tt.gather compiles without F16C");
+        assert_eq!(on, no_f16c);
+
+        // The last setting of a feature wins.
+        let back_on = x86_asm_with_features(GATHER_I8_TABLE, "x86-64-v3", "-avx2,+avx2")
+            .expect("tt.gather compiles");
+        assert!(back_on.contains("%ymm"), "expected AVX code in:\n{back_on}");
+    }
+
+    #[test]
+    fn multiply_adds_fuse_where_the_cpu_has_fma() {
+        for cpu in ["x86-64-v3", "x86-64-v4"] {
+            let asm = x86_asm(MUL_ADD, cpu).unwrap_or_else(|| panic!("compiles for {cpu}"));
+            assert!(asm.contains("vfmadd"), "expected vfmadd for {cpu}:\n{asm}");
+            assert!(!asm.contains("mulps"), "separate multiply for {cpu}:\n{asm}");
+        }
+        // Without FMA the pair stays apart; ivybridge has AVX but no FMA. A call to libm's
+        // fmaf per lane would be worse than either.
+        for (cpu, features) in
+            [("x86-64", ""), ("x86-64-v2", ""), ("ivybridge", ""), ("x86-64-v3", "-fma")]
+        {
+            let asm = x86_asm_with_features(MUL_ADD, cpu, features)
+                .unwrap_or_else(|| panic!("compiles for {cpu} {features}"));
+            assert!(!asm.contains("vfmadd"), "vfmadd for {cpu} {features}:\n{asm}");
+            assert!(!asm.contains("fmaf"), "fmaf call for {cpu} {features}:\n{asm}");
+            assert!(asm.contains("mulps") && asm.contains("addps"), "{cpu} {features}:\n{asm}");
+        }
     }
 }

@@ -174,6 +174,21 @@ def ConvertDotGeneric : Pass<"triton-cpu-convert-dot-generic", "mlir::ModuleOp">
                              "mlir::triton::cpu::TritonCPUDialect"];
 }
 
+def ConvertDotToVNNI : Pass<"triton-cpu-convert-dot-to-vnni", "mlir::ModuleOp"> {
+    let summary = "Lower i8 x i8 -> i32 dot products to x86 VNNI (vpdpbusd).";
+    let description = [{
+        Rank-2 int8 dots with K % 4 == 0 and N % 8 == 0 become vpdpbusd with the
+        columns as lanes, biasing b to unsigned and correcting exactly per row.
+    }];
+
+    let constructor = "mlir::triton::cpu::createConvertDotToVNNI()";
+
+    let dependentDialects = ["mlir::arith::ArithDialect",
+                             "mlir::LLVM::LLVMDialect",
+                             "mlir::vector::VectorDialect",
+                             "mlir::triton::cpu::TritonCPUDialect"];
+}
+
 def ConvertDotToNanokernel : Pass<"triton-cpu-convert-dot-to-nanokernel", "mlir::ModuleOp"> {
     let summary = "Convert dot product op to vector contraction and apply upstream patterns.";
     let description = [{

@@ -162,6 +162,10 @@ CpuBackend::CpuBackend(std::string target, bool debug)
            +[]() -> std::unique_ptr<Pass> {
              return cpu::createConvertDotToFMA();
            }},
+          {ttcpuir_convert_dot_to_vnni,
+           +[]() -> std::unique_ptr<Pass> {
+             return cpu::createConvertDotToVNNI();
+           }},
           {ttcpuir_convert_dot_generic,
            +[]() -> std::unique_ptr<Pass> {
              return cpu::createConvertDotGeneric();
@@ -313,6 +317,12 @@ LogicalResult CpuBackend::makeTTTCIR(MLIRContext &context, ModuleOp module) {
   if (has("avx512f")) {
     addCpuPass(pm, CpuPass::ttcpuir_convert_dot_to_fma);
   }
+  // int8 dots become vpdpbusd where the target has VNNI on 256-bit vectors
+  // (AVX-VNNI, or AVX512-VNNI with VL); the rest go to vector.contract.
+  if (arch == "x86_64" &&
+      (has("avxvnni") || (has("avx512vnni") && has("avx512vl")))) {
+    addCpuPass(pm, CpuPass::ttcpuir_convert_dot_to_vnni);
+  }
   addCpuPass(pm, CpuPass::ttcpuir_convert_dot_generic);
 
   // Only x86 can lack native BF16, hence the arch check; there is no lowering
@@ -435,6 +445,17 @@ std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass) {
   return std::nullopt;
 }
 
+unsigned CpuBackend::x86ShuffleBits() const {
+  if (getTargetArch() != "x86_64")
+    return 0;
+  const std::set<std::string> features = getTargetFeatures();
+  if (features.count("avx2"))
+    return 256;
+  if (features.count("ssse3"))
+    return 128;
+  return 0;
+}
+
 std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,
                                             unsigned arg0) {
   m_last_error = std::nullopt;
@@ -442,7 +463,7 @@ std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,
 
   switch (pass) {
   case CpuPass::ttcpuir_convert_elem_manip_ops:
-    pm.addPass(cpu::createConvertElemManipOps(arg0));
+    pm.addPass(cpu::createConvertElemManipOps(arg0, x86ShuffleBits()));
     break;
 
   default:
