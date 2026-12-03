@@ -97,19 +97,21 @@ void X86Backend::resolve() const {
   std::unique_ptr<llvm::MCSubtargetInfo> sti(
       target->createMCSubtargetInfo(triple, cpu, features));
 
-  // Every feature the cpu and features enable, implied ones included;
-  // tuning flags are left to the cpu name, which carries them.
+  // Every feature the cpu and features leave on ("+") or off ("-"), implied
+  // ones included. The target machine is created with the cpu name too, which
+  // turns a feature the caller disabled back on unless it is listed as off.
+  // Tuning flags are left to the cpu name, which carries them.
   const llvm::FeatureBitset &bits = sti->getFeatureBits();
   std::string expanded;
   for (const llvm::SubtargetFeatureKV &kv : sti->getAllProcessorFeatures()) {
     llvm::StringRef key(kv.key());
-    if (!bits.test(kv.Value) || key.starts_with("tuning-")) {
+    if (key.starts_with("tuning-")) {
       continue;
     }
     if (!expanded.empty()) {
       expanded += ",";
     }
-    expanded += "+" + key.str();
+    expanded += (bits.test(kv.Value) ? "+" : "-") + key.str();
   }
   m_resolved_cpu = cpu;
   m_resolved_features = expanded;

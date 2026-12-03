@@ -196,19 +196,26 @@ module {
         compiler.get_asm().filter(|asm| !asm.is_empty()).map(str::to_owned)
     }
 
-    /// Compiles `ttir` for x86_64 with `cpu` and returns the assembly. As for [`riscv_asm`],
-    /// linking needs a sysroot a unit test lacks, so the result isn't checked.
+    /// [`x86_asm_with_features`] with only the features `cpu` has.
     fn x86_asm(ttir: &str, cpu: &str) -> Option<String> {
+        x86_asm_with_features(ttir, cpu, "")
+    }
+
+    /// Compiles `ttir` for x86_64 with `cpu` and `features` and returns the assembly. As for
+    /// [`riscv_asm`], linking needs a sysroot a unit test lacks, so the result isn't checked.
+    fn x86_asm_with_features(ttir: &str, cpu: &str, features: &str) -> Option<String> {
         let context = create_test_context();
         load_triton_dialect(&context);
         let module = Module::parse(&context, ttir).expect("valid TTIR");
 
         let cpu = CString::new(cpu).unwrap();
+        let features = CString::new(features).unwrap();
         let mut options = CompileOptions::default_x86();
-        // Safety: default_x86() selects the x86 variant of the union, and `cpu` outlives the
-        // compiler that reads it.
+        // Safety: default_x86() selects the x86 variant of the union, and `cpu` and `features`
+        // outlive the compiler that reads them.
         unsafe {
             options.data.x86.cpu = cpu.as_ptr();
+            options.data.x86.features = features.as_ptr();
         }
         let mut compiler = TritonCompiler::new(context.to_raw(), "x86", &options)?;
         let _linked = compiler.compile(module.to_raw());
@@ -344,5 +351,25 @@ module {{
     fn gather_compiles_without_rvv() {
         let asm = riscv_asm("+m,+a,+f,+d,+c").expect("tt.gather compiles without RVV");
         assert!(!asm.contains("vrgather"), "vrgather without the V extension:\n{asm}");
+    }
+
+    #[test]
+    fn x86_features_turned_off_stay_off() {
+        // The cpu name implies the feature, so codegen has to be told it is off as well.
+        let on = x86_asm(GATHER_I8_TABLE, "x86-64-v3").expect("tt.gather compiles for x86-64-v3");
+        assert!(on.contains("%ymm"), "expected AVX code in:\n{on}");
+        let off = x86_asm_with_features(GATHER_I8_TABLE, "x86-64-v3", "-avx")
+            .expect("tt.gather compiles without AVX");
+        assert!(!off.contains("%ymm") && !off.contains("vmov"), "AVX code despite -avx:\n{off}");
+
+        // Turning a feature off leaves the cpu's others alone.
+        let no_f16c = x86_asm_with_features(GATHER_I8_TABLE, "x86-64-v3", "-f16c")
+            .expect("tt.gather compiles without F16C");
+        assert_eq!(on, no_f16c);
+
+        // The last setting of a feature wins.
+        let back_on = x86_asm_with_features(GATHER_I8_TABLE, "x86-64-v3", "-avx2,+avx2")
+            .expect("tt.gather compiles");
+        assert!(back_on.contains("%ymm"), "expected AVX code in:\n{back_on}");
     }
 }
