@@ -171,6 +171,25 @@ module {
 }
 "#;
 
+    /// `y = x * y + y` on f32.
+    const MUL_ADD: &str = r#"
+module {
+  tt.func public @mul_add(%xp: !tt.ptr<f32>, %yp: !tt.ptr<f32>) {
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %xs = tt.splat %xp : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %xa = tt.addptr %xs, %r : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %x = tt.load %xa : tensor<16x!tt.ptr<f32>>
+    %ys = tt.splat %yp : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %ya = tt.addptr %ys, %r : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %y = tt.load %ya : tensor<16x!tt.ptr<f32>>
+    %m = arith.mulf %x, %y : tensor<16xf32>
+    %z = arith.addf %m, %y : tensor<16xf32>
+    tt.store %ya, %z : tensor<16x!tt.ptr<f32>>
+    tt.return
+  }
+}
+"#;
+
     /// Compiles `GATHER_I8_TABLE` for riscv64 with `features` and returns the
     /// assembly, or `None` if no assembly was produced.
     ///
@@ -371,5 +390,25 @@ module {{
         let back_on = x86_asm_with_features(GATHER_I8_TABLE, "x86-64-v3", "-avx2,+avx2")
             .expect("tt.gather compiles");
         assert!(back_on.contains("%ymm"), "expected AVX code in:\n{back_on}");
+    }
+
+    #[test]
+    fn multiply_adds_fuse_where_the_cpu_has_fma() {
+        for cpu in ["x86-64-v3", "x86-64-v4"] {
+            let asm = x86_asm(MUL_ADD, cpu).unwrap_or_else(|| panic!("compiles for {cpu}"));
+            assert!(asm.contains("vfmadd"), "expected vfmadd for {cpu}:\n{asm}");
+            assert!(!asm.contains("mulps"), "separate multiply for {cpu}:\n{asm}");
+        }
+        // Without FMA the pair stays apart; ivybridge has AVX but no FMA. A call to libm's
+        // fmaf per lane would be worse than either.
+        for (cpu, features) in
+            [("x86-64", ""), ("x86-64-v2", ""), ("ivybridge", ""), ("x86-64-v3", "-fma")]
+        {
+            let asm = x86_asm_with_features(MUL_ADD, cpu, features)
+                .unwrap_or_else(|| panic!("compiles for {cpu} {features}"));
+            assert!(!asm.contains("vfmadd"), "vfmadd for {cpu} {features}:\n{asm}");
+            assert!(!asm.contains("fmaf"), "fmaf call for {cpu} {features}:\n{asm}");
+            assert!(asm.contains("mulps") && asm.contains("addps"), "{cpu} {features}:\n{asm}");
+        }
     }
 }
