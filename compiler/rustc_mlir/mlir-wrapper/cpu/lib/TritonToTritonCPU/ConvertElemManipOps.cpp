@@ -335,7 +335,8 @@ private:
 
     int64_t chunk = 0, padTo = 0;
     const char *intrinsic = nullptr;
-    if (width == 8 && tableLen <= 16) {
+    // pshufb takes <N x i8> only, so 8-bit floats go through memory.
+    if (elemTy.isInteger(8) && tableLen <= 16) {
       padTo = 16;
       if (x86ShuffleBits >= 256 && n % 32 == 0) {
         chunk = 32;
