@@ -197,9 +197,15 @@ module {
     /// library with `ld.lld`, which teenyc finds in its sysroot but a unit test
     /// has no sysroot to find it in. The assembly is emitted before that step.
     fn riscv_asm(features: &str) -> Option<String> {
+        riscv_asm_for(GATHER_I8_TABLE, features)
+    }
+
+    /// Compiles `ttir` for riscv64 with `features` and returns the assembly, as
+    /// [`riscv_asm`] does for `GATHER_I8_TABLE`.
+    fn riscv_asm_for(ttir: &str, features: &str) -> Option<String> {
         let context = create_test_context();
         load_triton_dialect(&context);
-        let module = Module::parse(&context, GATHER_I8_TABLE).expect("valid TTIR");
+        let module = Module::parse(&context, ttir).expect("valid TTIR");
 
         let cpu = CString::new("generic-rv64").unwrap();
         let features = CString::new(features).unwrap();
@@ -409,6 +415,106 @@ module {{
             assert!(!asm.contains("vfmadd"), "vfmadd for {cpu} {features}:\n{asm}");
             assert!(!asm.contains("fmaf"), "fmaf call for {cpu} {features}:\n{asm}");
             assert!(asm.contains("mulps") && asm.contains("addps"), "{cpu} {features}:\n{asm}");
+        }
+    }
+
+    /// `c[m, n] = a[m, k] . b[k, n]`: i8 operands with an i32 result, or f16 with f32.
+    /// With `transposed`, b is loaded as `[n, k]` and transposed, as Linear's weights are.
+    fn ime_dot(fp16: bool, m: usize, n: usize, k: usize, transposed: bool) -> String {
+        let (ab, c) = if fp16 { ("f16", "f32") } else { ("i8", "i32") };
+        let (an, bn, cn) = (m * k, k * n, m * n);
+        let b = if transposed {
+            format!(
+                "%b2 = tt.reshape %b1 : tensor<{bn}x{ab}> -> tensor<{n}x{k}x{ab}>
+    %b = tt.trans %b2 {{order = array<i32: 1, 0>}} : tensor<{n}x{k}x{ab}> -> tensor<{k}x{n}x{ab}>"
+            )
+        } else {
+            format!("%b = tt.reshape %b1 : tensor<{bn}x{ab}> -> tensor<{k}x{n}x{ab}>")
+        };
+        format!(
+            r#"
+module {{
+  tt.func public @ime_dot(%ap: !tt.ptr<{ab}>, %bp: !tt.ptr<{ab}>, %cp: !tt.ptr<{c}>) {{
+    %ar = tt.make_range {{end = {an} : i32, start = 0 : i32}} : tensor<{an}xi32>
+    %as = tt.splat %ap : !tt.ptr<{ab}> -> tensor<{an}x!tt.ptr<{ab}>>
+    %aa = tt.addptr %as, %ar : tensor<{an}x!tt.ptr<{ab}>>, tensor<{an}xi32>
+    %a1 = tt.load %aa : tensor<{an}x!tt.ptr<{ab}>>
+    %a = tt.reshape %a1 : tensor<{an}x{ab}> -> tensor<{m}x{k}x{ab}>
+    %br = tt.make_range {{end = {bn} : i32, start = 0 : i32}} : tensor<{bn}xi32>
+    %bs = tt.splat %bp : !tt.ptr<{ab}> -> tensor<{bn}x!tt.ptr<{ab}>>
+    %ba = tt.addptr %bs, %br : tensor<{bn}x!tt.ptr<{ab}>>, tensor<{bn}xi32>
+    %b1 = tt.load %ba : tensor<{bn}x!tt.ptr<{ab}>>
+    {b}
+    %cr = tt.make_range {{end = {cn} : i32, start = 0 : i32}} : tensor<{cn}xi32>
+    %cs = tt.splat %cp : !tt.ptr<{c}> -> tensor<{cn}x!tt.ptr<{c}>>
+    %ca = tt.addptr %cs, %cr : tensor<{cn}x!tt.ptr<{c}>>, tensor<{cn}xi32>
+    %c1 = tt.load %ca : tensor<{cn}x!tt.ptr<{c}>>
+    %c = tt.reshape %c1 : tensor<{cn}x{c}> -> tensor<{m}x{n}x{c}>
+    %d = tt.dot %a, %b, %c : tensor<{m}x{k}x{ab}> * tensor<{k}x{n}x{ab}> -> tensor<{m}x{n}x{c}>
+    %d1 = tt.reshape %d : tensor<{m}x{n}x{c}> -> tensor<{cn}x{c}>
+    tt.store %ca, %d1 : tensor<{cn}x!tt.ptr<{c}>>
+    tt.return
+  }}
+}}
+"#
+        )
+    }
+
+    /// The features of a K3 A100 core (1024-bit vectors, IME2), and of a 256-bit core with
+    /// IME1 (a K1's X60, or a K3's X100).
+    const A100: &str = "+m,+a,+f,+d,+c,+v,+zfh,+zvfh,+zvl1024b,+xsmtvdotii";
+    const X60: &str = "+m,+a,+f,+d,+c,+v,+zfh,+zvfh,+zvl256b,+xsmtvdot";
+
+    /// The destination register of each IME instruction `mnemonic` in `asm`.
+    fn ime_destinations(asm: &str, mnemonic: &str) -> Vec<u32> {
+        asm.lines()
+            .filter_map(|l| l.trim().strip_prefix(mnemonic)?.trim().strip_prefix('v'))
+            .filter_map(|rest| rest.split(',').next()?.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn int8_dot_lowers_to_vmadot_with_ime() {
+        // One 8x16x8 tile per instruction at 1024 bits, 4x8x4 at 256: a 16x16x32 dot is
+        // 2 x 2 x 2 of the first and 4 x 4 x 4 of the second.
+        for (features, count) in [(A100, 8), (X60, 64)] {
+            for transposed in [false, true] {
+                let asm = riscv_asm_for(&ime_dot(false, 16, 16, 32, transposed), features)
+                    .unwrap_or_else(|| panic!("int8 dot compiles for {features}"));
+                let vd = ime_destinations(&asm, "smt.vmadot");
+                assert_eq!(vd.len(), count, "transposed {transposed}, {features}:\n{asm}");
+                // The accumulator is an even register pair.
+                assert!(vd.iter().all(|r| r % 2 == 0), "odd vd in {vd:?}:\n{asm}");
+            }
+        }
+    }
+
+    #[test]
+    fn fp16_dot_lowers_to_vfwmadot_on_ime2_only() {
+        let asm = riscv_asm_for(&ime_dot(true, 16, 16, 16, true), A100)
+            .expect("fp16 dot compiles with IME2");
+        let vd = ime_destinations(&asm, "smt.vfwmadot");
+        assert_eq!(vd.len(), 8, "2 x 2 x 2 8x8x8 tiles:\n{asm}");
+        assert!(vd.iter().all(|r| r % 2 == 0), "odd vd in {vd:?}:\n{asm}");
+
+        // IME1 has no fp16 multiply.
+        let asm = riscv_asm_for(&ime_dot(true, 16, 16, 16, true), X60)
+            .expect("fp16 dot compiles with IME1");
+        assert!(!asm.contains("smt."), "IME without IME2:\n{asm}");
+    }
+
+    #[test]
+    fn dots_ime_cannot_tile_take_the_generic_lowering() {
+        let no_ime = "+m,+a,+f,+d,+c,+v,+zvl1024b";
+        // No IME; K less than the 1024-bit tile's 16; a width IME's tile isn't known for.
+        for (dot, features) in [
+            (ime_dot(false, 16, 16, 32, true), no_ime),
+            (ime_dot(false, 16, 16, 8, true), A100),
+            (ime_dot(false, 16, 16, 32, true), "+m,+a,+f,+d,+c,+v,+zvl512b,+xsmtvdot"),
+        ] {
+            let asm = riscv_asm_for(&dot, features)
+                .unwrap_or_else(|| panic!("int8 dot compiles for {features}"));
+            assert!(!asm.contains("smt."), "IME for {features}:\n{asm}");
         }
     }
 }
