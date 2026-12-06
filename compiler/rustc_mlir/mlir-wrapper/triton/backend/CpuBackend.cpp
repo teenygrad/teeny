@@ -323,6 +323,14 @@ LogicalResult CpuBackend::makeTTTCIR(MLIRContext &context, ModuleOp module) {
       (has("avxvnni") || (has("avx512vnni") && has("avx512vl")))) {
     addCpuPass(pm, CpuPass::ttcpuir_convert_dot_to_vnni);
   }
+  // SpacemiT IME: int8 dots, and with IME2 fp16 dots, become one matrix
+  // multiply-accumulate per tile. The tile follows the vector width, which the
+  // pass takes from Zvl<N>b: it knows 256 (4x8x4) and 1024 (8x16x8) bits.
+  // int8 smt.vmadot is the same instruction under either extension.
+  if (arch == "riscv64" && (has("xsmtvdot") || has("xsmtvdotii"))) {
+    addCpuPass(pm, CpuPass::ttcpuir_convert_dot_to_ime, rvvMinVlen(),
+               /*convertFp16=*/has("xsmtvdotii"));
+  }
   addCpuPass(pm, CpuPass::ttcpuir_convert_dot_generic);
 
   // Only x86 can lack native BF16, hence the arch check; there is no lowering
@@ -464,6 +472,23 @@ std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,
   switch (pass) {
   case CpuPass::ttcpuir_convert_elem_manip_ops:
     pm.addPass(cpu::createConvertElemManipOps(arg0, x86ShuffleBits()));
+    break;
+
+  default:
+    return invalidCpuPass();
+  }
+
+  return std::nullopt;
+}
+
+std::optional<Error> CpuBackend::addCpuPass(PassManager &pm, CpuPass pass,
+                                            unsigned arg0, bool arg1) {
+  m_last_error = std::nullopt;
+  m_last_error_string = "";
+
+  switch (pass) {
+  case CpuPass::ttcpuir_convert_dot_to_ime:
+    pm.addPass(cpu::createConvertDotToIME(arg0, arg1));
     break;
 
   default:

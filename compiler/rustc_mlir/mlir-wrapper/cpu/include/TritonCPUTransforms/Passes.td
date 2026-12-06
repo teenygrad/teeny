@@ -174,6 +174,30 @@ def ConvertDotGeneric : Pass<"triton-cpu-convert-dot-generic", "mlir::ModuleOp">
                              "mlir::triton::cpu::TritonCPUDialect"];
 }
 
+def ConvertDotToIME : Pass<"triton-cpu-convert-dot-to-ime", "mlir::ModuleOp"> {
+    let summary = "Lower i8 and f16 dot products to SpacemiT IME (smt.vmadot, smt.vfwmadot).";
+    let description = [{
+        Rank-2 i8 x i8 -> i32 dots, and with convert-fp16 f16 x f16 -> f32 dots, whose
+        M, N and K are multiples of IME's tile become one smt.vmadot or smt.vfwmadot per
+        tile, emitted as inline asm. The tile follows the vector width: 4x8x4 int8 at
+        256 bits, 8x16x8 int8 and 8x8x8 fp16 at 1024.
+    }];
+
+    let options = [
+        Option<"vlen", "vlen", "unsigned", /*default*/"0",
+               "The cores' vector width in bits, which sets the tile; 256 or 1024.">,
+        Option<"convertFp16", "convert-fp16", "bool", /*default*/"false",
+               "Lower f16 dots to smt.vfwmadot (IME2, 1024-bit cores).">,
+    ];
+
+    let constructor = "mlir::triton::cpu::createConvertDotToIME()";
+
+    let dependentDialects = ["mlir::arith::ArithDialect",
+                             "mlir::LLVM::LLVMDialect",
+                             "mlir::vector::VectorDialect",
+                             "mlir::triton::cpu::TritonCPUDialect"];
+}
+
 def ConvertDotToVNNI : Pass<"triton-cpu-convert-dot-to-vnni", "mlir::ModuleOp"> {
     let summary = "Lower i8 x i8 -> i32 dot products to x86 VNNI (vpdpbusd).";
     let description = [{
