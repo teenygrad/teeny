@@ -205,7 +205,13 @@ LogicalResult WasmBackend::makeBIN(MLIRContext &context, ModuleOp module) {
   // (the kernel entry points), memory imported from the host, libm calls left
   // as `env` imports. The 1 MiB shadow stack goes first so a stack overflow
   // traps at address 0 instead of corrupting data.
-  llvm::SmallVector<llvm::StringRef, 16> args = {
+  // With the `atomics` feature (the threaded capability) the module imports
+  // a *shared* memory, so Web Workers can run program ids in parallel on the
+  // same tensors; each worker gives its instance its own stack by setting the
+  // exported __stack_pointer. The import's maximum must cover the host's
+  // memory, so it is the full 4 GiB.
+  const bool shared = getTargetFeatures().count("atomics") != 0;
+  llvm::SmallVector<llvm::StringRef, 20> args = {
       ldPath,
       "--no-entry",
       "--export-dynamic",
@@ -216,10 +222,15 @@ LogicalResult WasmBackend::makeBIN(MLIRContext &context, ModuleOp module) {
       "stack-size=1048576",
       "--export=__heap_base",
       "--export=__data_end",
+      "--export=__stack_pointer",
       "--strip-debug",
       "-o",
       wasmPath,
       objPath};
+  if (shared) {
+    args.push_back("--shared-memory");
+    args.push_back("--max-memory=4294967296");
+  }
   std::string errMsg;
   int rc = llvm::sys::ExecuteAndWait(ldPath, args, std::nullopt, {}, 0, 0,
                                      &errMsg);
