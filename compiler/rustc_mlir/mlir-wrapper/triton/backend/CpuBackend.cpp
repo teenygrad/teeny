@@ -38,6 +38,7 @@
 
 #include "cpu/include/Dialect/TritonCPU/IR/Dialect.h"
 
+#include "ApproximateMath.h"
 #include "CpuBackend.h"
 
 namespace mlir {
@@ -373,6 +374,9 @@ LogicalResult CpuBackend::makeLLIR(MLIRContext &context, ModuleOp module) {
   addCpuPass(pm, CpuPass::ttcpuir_atomic_ops_to_llvmir);
   addCpuPass(pm, CpuPass::ttcpuir_debug_ops_to_llvmir);
 
+  if (approximateMath()) {
+    pm.addPass(createApproximateMathPass());
+  }
   if (useVecLib(features)) {
     addCpuPass(pm, CpuPass::ttcpuir_math_to_vec_lib, kVecLib, features);
   }
