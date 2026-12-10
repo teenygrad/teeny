@@ -53,7 +53,9 @@ struct WasmCompileOptions {
 /// imports from `env`, which the host provides (e.g. from `Math`). The module's
 /// shadow stack sits at the bottom of the memory (`--stack-first`), followed
 /// by any constant data; it exports `__data_end` and `__heap_base` so the host
-/// can place its buffers above them.
+/// can place its buffers above them, and `__stack_pointer` so each thread can
+/// run on its own stack. With the `atomics` feature the imported memory is
+/// shared (for Web Workers).
 class WasmBackend : public CpuBackend {
 public:
   WasmBackend(std::string target, WasmCompileOptions options);
