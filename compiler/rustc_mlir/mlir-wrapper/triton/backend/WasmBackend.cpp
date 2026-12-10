@@ -83,6 +83,10 @@ std::set<std::string> WasmBackend::getTargetFeatures() const {
   return features;
 }
 
+bool WasmBackend::rollDots() const {
+  return !std::getenv("TEENYC_WASM_UNROLL_DOTS");
+}
+
 bool WasmBackend::useVecLib(const std::set<std::string> &) const {
   return false;
 }

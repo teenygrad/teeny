@@ -331,7 +331,11 @@ LogicalResult CpuBackend::makeTTTCIR(MLIRContext &context, ModuleOp module) {
     addCpuPass(pm, CpuPass::ttcpuir_convert_dot_to_ime, rvvMinVlen(),
                /*convertFp16=*/has("xsmtvdotii"));
   }
-  addCpuPass(pm, CpuPass::ttcpuir_convert_dot_generic);
+  if (rollDots()) {
+    pm.addPass(cpu::createConvertDotGeneric(/*rolled=*/true));
+  } else {
+    addCpuPass(pm, CpuPass::ttcpuir_convert_dot_generic);
+  }
 
   // Only x86 can lack native BF16, hence the arch check; there is no lowering
   // for mixed-precision matmul or for FP8/FP16/BF16 math library calls, so

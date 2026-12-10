@@ -166,11 +166,22 @@ def ConvertDotGeneric : Pass<"triton-cpu-convert-dot-generic", "mlir::ModuleOp">
     let summary = "Generic convertion of dot product op.";
     let description = [{
         This pass is used to lower matmul operations to generic vector code.
+        With `rolled`, 2-D float dots become loops over rows and the reduction
+        dimension (one N-wide row update per iteration) instead of a
+        vector.contract, which later lowering fully unrolls: much smaller code
+        for targets where size matters, such as WebAssembly.
     }];
+
+    let options = [
+        Option<"rolled", "rolled", "bool", /*default*/"false",
+               "Lower 2-D float dots to scf loops over stack buffers.">
+    ];
 
     let constructor = "mlir::triton::cpu::createConvertDotGeneric()";
 
     let dependentDialects = ["mlir::vector::VectorDialect",
+                             "mlir::scf::SCFDialect",
+                             "mlir::memref::MemRefDialect",
                              "mlir::triton::cpu::TritonCPUDialect"];
 }
 

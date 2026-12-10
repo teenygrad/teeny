@@ -75,6 +75,11 @@ protected:
 
   virtual std::unique_ptr<llvm::TargetMachine> createTargetMachine() override;
 
+  /// Kernels are downloaded by browsers, and vector.contract's full unroll
+  /// makes a 64x64 dot hundreds of KB: dots are lowered as loops instead.
+  /// TEENYC_WASM_UNROLL_DOTS=1 restores the unrolled lowering.
+  virtual bool rollDots() const override;
+
 private:
   llvm::Triple targetTriple() const;
   std::string llvmCpu() const;

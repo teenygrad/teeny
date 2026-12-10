@@ -2,7 +2,10 @@
 
 #include "cpu/include/TritonCPUTransforms/Passes.h"
 
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
@@ -31,6 +34,8 @@ public:
   explicit DotConversionTarget(MLIRContext &ctx) : ConversionTarget(ctx) {
     addLegalDialect<vector::VectorDialect>();
     addLegalDialect<arith::ArithDialect>();
+    addLegalDialect<scf::SCFDialect>();
+    addLegalDialect<memref::MemRefDialect>();
     addLegalDialect<TritonDialect>();
     addLegalDialect<TritonCPUDialect>();
     addIllegalOp<cpu::DotOp>();
@@ -97,11 +102,77 @@ struct DotOpConversion : public OpConversionPattern<cpu::DotOp> {
   }
 };
 
+/// C[M, N] = A[M, K] * B[K, N] + C as loops: A, B and C go to stack buffers
+/// (allocated once at function entry), then for each row m and each k,
+/// C[m, :] += A[m, k] * B[k, :] on N-wide vectors. The code is one row update
+/// regardless of M and K, where vector.contract unrolls to M * K of them.
+struct RolledDotConversion : public OpConversionPattern<cpu::DotOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(cpu::DotOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value a = op.getA(), b = op.getB(), c = op.getC();
+    auto aType = cast<VectorType>(a.getType());
+    auto bType = cast<VectorType>(b.getType());
+    auto cType = cast<VectorType>(c.getType());
+    Type elem = cType.getElementType();
+    if (aType.getRank() != 2 || !isa<FloatType>(elem) ||
+        aType.getElementType() != elem || bType.getElementType() != elem)
+      return failure();
+    auto func = op->getParentOfType<FunctionOpInterface>();
+    if (!func || func.isExternal())
+      return failure();
+
+    const int64_t M = aType.getDimSize(0), K = aType.getDimSize(1),
+                  N = bType.getDimSize(1);
+    Value aBuf, bBuf, cBuf;
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&func.getFunctionBody().front());
+      aBuf = memref::AllocaOp::create(rewriter, loc, MemRefType::get({M, K}, elem));
+      bBuf = memref::AllocaOp::create(rewriter, loc, MemRefType::get({K, N}, elem));
+      cBuf = memref::AllocaOp::create(rewriter, loc, MemRefType::get({M, N}, elem));
+    }
+    Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
+    Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
+    SmallVector<bool> inBounds = {true, true};
+    vector::TransferWriteOp::create(rewriter, loc, a, aBuf, ValueRange{zero, zero}, inBounds);
+    vector::TransferWriteOp::create(rewriter, loc, b, bBuf, ValueRange{zero, zero}, inBounds);
+    vector::TransferWriteOp::create(rewriter, loc, c, cBuf, ValueRange{zero, zero}, inBounds);
+
+    auto rowType = VectorType::get({N}, elem);
+    Value mEnd = arith::ConstantIndexOp::create(rewriter, loc, M);
+    Value kEnd = arith::ConstantIndexOp::create(rewriter, loc, K);
+    scf::ForOp::create(
+        rewriter, loc, zero, mEnd, one, ValueRange{},
+        [&](OpBuilder &bm, Location l, Value m, ValueRange) {
+          Value acc0 = vector::LoadOp::create(bm, l, rowType, cBuf, ValueRange{m, zero});
+          auto kLoop = scf::ForOp::create(
+              bm, l, zero, kEnd, one, ValueRange{acc0},
+              [&](OpBuilder &bk, Location l2, Value k, ValueRange iter) {
+                Value aval = memref::LoadOp::create(bk, l2, aBuf, ValueRange{m, k});
+                Value asplat = vector::BroadcastOp::create(bk, l2, rowType, aval);
+                Value brow = vector::LoadOp::create(bk, l2, rowType, bBuf, ValueRange{k, zero});
+                Value prod = arith::MulFOp::create(bk, l2, asplat, brow);
+                Value sum = arith::AddFOp::create(bk, l2, iter[0], prod);
+                scf::YieldOp::create(bk, l2, sum);
+              });
+          vector::StoreOp::create(bm, l, kLoop.getResult(0), cBuf, ValueRange{m, zero});
+          scf::YieldOp::create(bm, l);
+        });
+    Value pad = arith::ConstantOp::create(rewriter, loc, elem, rewriter.getFloatAttr(elem, 0.0));
+    rewriter.replaceOpWithNewOp<vector::TransferReadOp>(
+        op, cType, cBuf, ValueRange{zero, zero}, pad, inBounds);
+    return success();
+  }
+};
+
 struct ConvertDotGeneric
     : public triton::cpu::impl::ConvertDotGenericBase<ConvertDotGeneric> {
   using ConvertDotGenericBase::ConvertDotGenericBase;
 
-  ConvertDotGeneric() : ConvertDotGenericBase() {}
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
@@ -109,6 +180,11 @@ struct ConvertDotGeneric
 
     DotConversionTarget convTarget(*context);
     RewritePatternSet patterns(context);
+    if (rolled) {
+      // Higher benefit: the rolled lowering wins where it applies; other dots
+      // (rank 3, integer) still get vector.contract.
+      patterns.add<RolledDotConversion>(context, /*benefit=*/2);
+    }
     patterns.add<DotOpConversion>(context);
 
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
@@ -124,6 +200,12 @@ namespace cpu {
 
 std::unique_ptr<OperationPass<ModuleOp>> createConvertDotGeneric() {
   return std::make_unique<ConvertDotGeneric>();
+}
+
+std::unique_ptr<OperationPass<ModuleOp>> createConvertDotGeneric(bool rolled) {
+  ConvertDotGenericOptions options;
+  options.rolled = rolled;
+  return std::make_unique<ConvertDotGeneric>(options);
 }
 
 } // namespace cpu
