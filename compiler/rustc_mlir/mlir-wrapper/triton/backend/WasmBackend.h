@@ -80,6 +80,11 @@ protected:
   /// TEENYC_WASM_UNROLL_DOTS=1 restores the unrolled lowering.
   virtual bool rollDots() const override;
 
+  /// Math runs in the kernel as vectorized polynomials rather than one call
+  /// per element into the host's `Math`; TEENYC_WASM_LIBM_MATH=1 keeps the
+  /// host calls.
+  virtual bool approximateMath() const override;
+
 private:
   llvm::Triple targetTriple() const;
   std::string llvmCpu() const;

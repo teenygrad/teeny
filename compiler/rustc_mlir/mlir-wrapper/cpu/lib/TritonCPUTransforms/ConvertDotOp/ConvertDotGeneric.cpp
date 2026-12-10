@@ -11,7 +11,9 @@
 
 #include "cpu/include/Dialect/TritonCPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <utility>
 
 namespace mlir {
@@ -127,19 +129,55 @@ struct RolledDotConversion : public OpConversionPattern<cpu::DotOp> {
 
     const int64_t M = aType.getDimSize(0), K = aType.getDimSize(1),
                   N = bType.getDimSize(1);
-    Value aBuf, bBuf, cBuf;
-    {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(&func.getFunctionBody().front());
-      aBuf = memref::AllocaOp::create(rewriter, loc, MemRefType::get({M, K}, elem));
-      bBuf = memref::AllocaOp::create(rewriter, loc, MemRefType::get({K, N}, elem));
-      cBuf = memref::AllocaOp::create(rewriter, loc, MemRefType::get({M, N}, elem));
+    if (std::getenv("TEENYC_DEBUG_ROLLED_DOTS")) {
+      for (Value v : {a, b, c}) {
+        llvm::errs() << "rolled dot operand: ";
+        if (Operation *def = v.getDefiningOp())
+          def->print(llvm::errs());
+        else
+          llvm::errs() << "block argument";
+        llvm::errs() << "\n";
+      }
     }
     Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
     Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
     SmallVector<bool> inBounds = {true, true};
-    vector::TransferWriteOp::create(rewriter, loc, a, aBuf, ValueRange{zero, zero}, inBounds);
-    vector::TransferWriteOp::create(rewriter, loc, b, bBuf, ValueRange{zero, zero}, inBounds);
+
+    // Operands that are plain in-bounds reads of a rank-2 memref are used
+    // where they live; anything else is copied to a stack buffer first.
+    auto direct = [&](Value v) -> std::optional<std::pair<Value, SmallVector<Value>>> {
+      auto read = v.getDefiningOp<vector::TransferReadOp>();
+      if (!read || read.getMask() || !read.getPermutationMap().isMinorIdentity())
+        return std::nullopt;
+      auto src = dyn_cast<MemRefType>(read.getBase().getType());
+      if (!src || src.getRank() != 2 || src.getElementType() != elem)
+        return std::nullopt;
+      for (bool ib : read.getInBoundsValues())
+        if (!ib)
+          return std::nullopt;
+      return std::make_pair(read.getBase(), SmallVector<Value>(read.getIndices()));
+    };
+    auto buffer = [&](Value v, int64_t rows, int64_t cols)
+        -> std::pair<Value, SmallVector<Value>> {
+      if (auto d = direct(v))
+        return *d;
+      Value buf;
+      {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(&func.getFunctionBody().front());
+        buf = memref::AllocaOp::create(rewriter, loc, MemRefType::get({rows, cols}, elem));
+      }
+      vector::TransferWriteOp::create(rewriter, loc, v, buf, ValueRange{zero, zero}, inBounds);
+      return {buf, {zero, zero}};
+    };
+    auto [aSrc, aIdx] = buffer(a, M, K);
+    auto [bSrc, bIdx] = buffer(b, K, N);
+    Value cBuf;
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&func.getFunctionBody().front());
+      cBuf = memref::AllocaOp::create(rewriter, loc, MemRefType::get({M, N}, elem));
+    }
     vector::TransferWriteOp::create(rewriter, loc, c, cBuf, ValueRange{zero, zero}, inBounds);
 
     auto rowType = VectorType::get({N}, elem);
@@ -152,9 +190,12 @@ struct RolledDotConversion : public OpConversionPattern<cpu::DotOp> {
           auto kLoop = scf::ForOp::create(
               bm, l, zero, kEnd, one, ValueRange{acc0},
               [&](OpBuilder &bk, Location l2, Value k, ValueRange iter) {
-                Value aval = memref::LoadOp::create(bk, l2, aBuf, ValueRange{m, k});
+                Value am = arith::AddIOp::create(bk, l2, aIdx[0], m);
+                Value ak = arith::AddIOp::create(bk, l2, aIdx[1], k);
+                Value aval = memref::LoadOp::create(bk, l2, aSrc, ValueRange{am, ak});
                 Value asplat = vector::BroadcastOp::create(bk, l2, rowType, aval);
-                Value brow = vector::LoadOp::create(bk, l2, rowType, bBuf, ValueRange{k, zero});
+                Value bk0 = arith::AddIOp::create(bk, l2, bIdx[0], k);
+                Value brow = vector::LoadOp::create(bk, l2, rowType, bSrc, ValueRange{bk0, bIdx[1]});
                 Value prod = arith::MulFOp::create(bk, l2, asplat, brow);
                 Value sum = arith::AddFOp::create(bk, l2, iter[0], prod);
                 scf::YieldOp::create(bk, l2, sum);
