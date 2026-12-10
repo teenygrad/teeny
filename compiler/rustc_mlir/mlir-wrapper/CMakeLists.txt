@@ -80,6 +80,7 @@ set(WRAPPER_SOURCES
     triton/backend/ElfCpuBackend.cpp
     triton/backend/RiscvBackend.cpp
     triton/backend/X86Backend.cpp
+    triton/backend/WasmBackend.cpp
     triton/backend/UpliftWhileToFor.cpp
 )
 
