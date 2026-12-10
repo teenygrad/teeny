@@ -38,6 +38,7 @@
 
 #include "cpu/include/Dialect/TritonCPU/IR/Dialect.h"
 
+#include "ApproximateMath.h"
 #include "CpuBackend.h"
 
 namespace mlir {
@@ -331,7 +332,11 @@ LogicalResult CpuBackend::makeTTTCIR(MLIRContext &context, ModuleOp module) {
     addCpuPass(pm, CpuPass::ttcpuir_convert_dot_to_ime, rvvMinVlen(),
                /*convertFp16=*/has("xsmtvdotii"));
   }
-  addCpuPass(pm, CpuPass::ttcpuir_convert_dot_generic);
+  if (rollDots()) {
+    pm.addPass(cpu::createConvertDotGeneric(/*rolled=*/true));
+  } else {
+    addCpuPass(pm, CpuPass::ttcpuir_convert_dot_generic);
+  }
 
   // Only x86 can lack native BF16, hence the arch check; there is no lowering
   // for mixed-precision matmul or for FP8/FP16/BF16 math library calls, so
@@ -377,6 +382,9 @@ LogicalResult CpuBackend::makeLLIR(MLIRContext &context, ModuleOp module) {
   addCpuPass(pm, CpuPass::ttcpuir_atomic_ops_to_llvmir);
   addCpuPass(pm, CpuPass::ttcpuir_debug_ops_to_llvmir);
 
+  if (approximateMath()) {
+    pm.addPass(createApproximateMathPass());
+  }
   if (useVecLib(features)) {
     addCpuPass(pm, CpuPass::ttcpuir_math_to_vec_lib, kVecLib, features);
   }
