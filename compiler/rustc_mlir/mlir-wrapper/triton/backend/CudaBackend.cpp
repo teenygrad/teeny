@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
@@ -35,6 +36,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Triple.h"
 
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
 #include "nvidia/hopper/include/Transforms/Passes.h"
@@ -50,6 +52,70 @@
 using namespace mlir;
 using namespace triton;
 using namespace nvidia_gpu;
+
+namespace {
+
+/// `value` with its elements extended to `element`, or unchanged if they
+/// already have that type.
+Value widen(OpBuilder &builder, Location loc, Value value, Type element) {
+  auto type = cast<RankedTensorType>(value.getType());
+  if (type.getElementType() == element)
+    return value;
+  auto wide = type.clone(element);
+  if (isa<IntegerType>(element))
+    return arith::ExtSIOp::create(builder, loc, wide, value);
+  return arith::ExtFOp::create(builder, loc, wide, value);
+}
+
+/// Makes each dot in `module` whose K is too small for the tensor cores an i32
+/// or IEEE f32 one, which Triton lowers to multiply-adds.
+///
+/// One MMAv2 instruction sums over 256 bits of K: 32 elements of i8, 16 of f16
+/// or 8 of f32. Triton gives it a shorter K by repeating elements, so each
+/// product is added more than once. From 128 bits that compiles to a wrong
+/// result; below, Triton fails to verify the dot or crashes lowering it. Its
+/// Python frontend rejects these dots (`min_dot_size`), and nothing after that
+/// checks again.
+///
+/// f64 dots are left alone, as there is no wider type to use.
+void widenDotsTooSmallForTensorCores(ModuleOp module) {
+  SmallVector<DotOp> dots;
+  module.walk([&](DotOp dot) {
+    auto a = dot.getA().getType();
+    Type operand = a.getElementType();
+    bool mayUseTensorCores =
+        operand.isInteger(8) || operand.isF16() || operand.isBF16() ||
+        (operand.isF32() && dot.getInputPrecision() == InputPrecision::TF32);
+    if (mayUseTensorCores && dot.getType().getElementTypeBitWidth() <= 32 &&
+        a.getShape().back() * a.getElementTypeBitWidth() < 256)
+      dots.push_back(dot);
+  });
+
+  for (DotOp dot : dots) {
+    OpBuilder builder(dot);
+    Location loc = dot.getLoc();
+    RankedTensorType resultType = dot.getType();
+    bool isInteger = resultType.getElementType().isInteger();
+    Type wide = isInteger ? Type(builder.getI32Type()) : builder.getF32Type();
+
+    Value a = widen(builder, loc, dot.getA(), wide);
+    Value b = widen(builder, loc, dot.getB(), wide);
+    Value c = widen(builder, loc, dot.getC(), wide);
+    Value result = DotOp::create(builder, loc, c.getType(), a, b, c,
+                                 InputPrecision::IEEE,
+                                 dot.getMaxNumImpreciseAcc());
+    if (result.getType() != resultType) {
+      if (isInteger)
+        result = arith::TruncIOp::create(builder, loc, resultType, result);
+      else
+        result = arith::TruncFOp::create(builder, loc, resultType, result);
+    }
+    dot.replaceAllUsesWith(result);
+    dot.erase();
+  }
+}
+
+} // namespace
 
 CudaBackend::CudaBackend(std::string target, CudaCompileOptions options)
     : Backend(target), m_options(options) {
@@ -331,6 +397,10 @@ LogicalResult CudaBackend::makeTTGIR(MLIRContext &context, ModuleOp module) {
     OpBuilder builder(&context);
     op->setAttr("ttg.maxnreg", builder.getI32IntegerAttr(maxnreg));
   }
+
+  // Before sm_80, Triton doesn't use the tensor cores at all.
+  if (capability_major >= 8)
+    widenDotsTooSmallForTensorCores(module);
 
   std::string capability_str =
       std::string("cuda:").append(std::to_string(static_cast<int>(capability)));
