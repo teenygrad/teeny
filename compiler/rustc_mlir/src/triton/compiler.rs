@@ -146,7 +146,7 @@ mod tests {
     use melior::ir::Module;
 
     use super::TritonCompiler;
-    use crate::ffi::CompileOptions;
+    use crate::ffi::{CompileOptions, OptionalI32};
     use crate::test::create_test_context;
     use crate::triton::load_triton_dialect;
 
@@ -515,6 +515,97 @@ module {{
             let asm = riscv_asm_for(&dot, features)
                 .unwrap_or_else(|| panic!("int8 dot compiles for {features}"));
             assert!(!asm.contains("smt."), "IME for {features}:\n{asm}");
+        }
+    }
+
+    /// Compiles `ttir` for CUDA `capability` (80 for sm_80) and returns the PTX.
+    fn cuda_asm(ttir: &str, capability: i32) -> Option<String> {
+        let context = create_test_context();
+        load_triton_dialect(&context);
+        let module = Module::parse(&context, ttir).expect("valid TTIR");
+
+        let mut options = CompileOptions::default_cuda();
+        // Safety: default_cuda() selects the cuda variant of the union.
+        unsafe {
+            options.data.cuda.capability = capability;
+            options.data.cuda.ptx_version = OptionalI32::some(87);
+        }
+        let mut compiler = TritonCompiler::new(context.to_raw(), "cuda", &options)?;
+        if !compiler.compile(module.to_raw()) {
+            return None;
+        }
+        compiler.get_asm().filter(|asm| !asm.is_empty()).map(str::to_owned)
+    }
+
+    /// `c[16, 16] = a[16, k] . b[k, 16] + c` on `ab` operands and a `c` result. `precision` is
+    /// `tt.dot`'s `inputPrecision`.
+    fn square_dot(ab: &str, c: &str, k: usize, precision: &str) -> String {
+        format!(
+            r#"
+module {{
+  tt.func public @square_dot(%ap: !tt.ptr<{ab}>, %bp: !tt.ptr<{ab}>, %cp: !tt.ptr<{c}>) {{
+    %kn = arith.constant {k} : i32
+    %n = arith.constant 16 : i32
+    %kn1 = tt.splat %kn : i32 -> tensor<16x1xi32>
+    %n1 = tt.splat %n : i32 -> tensor<{k}x1xi32>
+    %nc = tt.splat %n : i32 -> tensor<16x1xi32>
+    %r16 = tt.make_range {{end = 16 : i32, start = 0 : i32}} : tensor<16xi32>
+    %rk = tt.make_range {{end = {k} : i32, start = 0 : i32}} : tensor<{k}xi32>
+    %r16c = tt.expand_dims %r16 {{axis = 1 : i32}} : tensor<16xi32> -> tensor<16x1xi32>
+    %rkc = tt.expand_dims %rk {{axis = 1 : i32}} : tensor<{k}xi32> -> tensor<{k}x1xi32>
+    %r16r = tt.expand_dims %r16 {{axis = 0 : i32}} : tensor<16xi32> -> tensor<1x16xi32>
+    %rkr = tt.expand_dims %rk {{axis = 0 : i32}} : tensor<{k}xi32> -> tensor<1x{k}xi32>
+    %ao0 = arith.muli %r16c, %kn1 : tensor<16x1xi32>
+    %ao1 = tt.broadcast %ao0 : tensor<16x1xi32> -> tensor<16x{k}xi32>
+    %ao2 = tt.broadcast %rkr : tensor<1x{k}xi32> -> tensor<16x{k}xi32>
+    %ao = arith.addi %ao1, %ao2 : tensor<16x{k}xi32>
+    %bo0 = arith.muli %rkc, %n1 : tensor<{k}x1xi32>
+    %bo1 = tt.broadcast %bo0 : tensor<{k}x1xi32> -> tensor<{k}x16xi32>
+    %bo2 = tt.broadcast %r16r : tensor<1x16xi32> -> tensor<{k}x16xi32>
+    %bo = arith.addi %bo1, %bo2 : tensor<{k}x16xi32>
+    %co0 = arith.muli %r16c, %nc : tensor<16x1xi32>
+    %co1 = tt.broadcast %co0 : tensor<16x1xi32> -> tensor<16x16xi32>
+    %co2 = tt.broadcast %r16r : tensor<1x16xi32> -> tensor<16x16xi32>
+    %co = arith.addi %co1, %co2 : tensor<16x16xi32>
+    %as = tt.splat %ap : !tt.ptr<{ab}> -> tensor<16x{k}x!tt.ptr<{ab}>>
+    %aa = tt.addptr %as, %ao : tensor<16x{k}x!tt.ptr<{ab}>>, tensor<16x{k}xi32>
+    %a = tt.load %aa : tensor<16x{k}x!tt.ptr<{ab}>>
+    %bs = tt.splat %bp : !tt.ptr<{ab}> -> tensor<{k}x16x!tt.ptr<{ab}>>
+    %ba = tt.addptr %bs, %bo : tensor<{k}x16x!tt.ptr<{ab}>>, tensor<{k}x16xi32>
+    %b = tt.load %ba : tensor<{k}x16x!tt.ptr<{ab}>>
+    %cs = tt.splat %cp : !tt.ptr<{c}> -> tensor<16x16x!tt.ptr<{c}>>
+    %ca = tt.addptr %cs, %co : tensor<16x16x!tt.ptr<{c}>>, tensor<16x16xi32>
+    %c = tt.load %ca : tensor<16x16x!tt.ptr<{c}>>
+    %d = tt.dot %a, %b, %c, inputPrecision = {precision} : tensor<16x{k}x{ab}> * tensor<{k}x16x{ab}> -> tensor<16x16x{c}>
+    tt.store %ca, %d : tensor<16x16x!tt.ptr<{c}>>
+    tt.return
+  }}
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn test_cuda_dots_use_tensor_cores_only_from_their_smallest_k() {
+        // teeny#87: one tensor core instruction sums over 256 bits of K. With less, these dots
+        // crashed, failed to verify, or counted each product twice.
+        for (ab, c, precision, smallest_k) in [
+            ("i8", "i32", "ieee", 32),
+            ("f16", "f32", "ieee", 16),
+            ("f16", "f16", "ieee", 16),
+            ("bf16", "f32", "ieee", 16),
+            ("f32", "f32", "tf32", 8),
+        ] {
+            // The passes that run differ between these GPU generations.
+            for capability in [80, 90, 100, 120] {
+                for k in [1, 2, 4, 8, 16, 32] {
+                    let case = format!("{ab} -> {c} {precision}, K = {k}, sm_{capability}");
+                    let ptx = cuda_asm(&square_dot(ab, c, k, precision), capability)
+                        .unwrap_or_else(|| panic!("{case} compiles"));
+                    let tensor_cores = ptx.contains("mma.sync");
+                    assert_eq!(tensor_cores, k >= smallest_k, "tensor cores for {case}:\n{ptx}");
+                }
+            }
         }
     }
 }
