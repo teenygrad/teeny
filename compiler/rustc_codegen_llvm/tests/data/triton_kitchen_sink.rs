@@ -78,9 +78,9 @@ fn kitchen_sink<T: Triton, D: Float, const BLOCK_SIZE: i32, const USE_BIAS: bool
     // 2 * BLOCK_SIZE = 2048 = 32 * 64.
     let lhs = T::view(sp0, &[32, 64]);
     let rhs = T::view(sp1, &[64, 32]);
-    let dot = T::dot::<D, D>(lhs, rhs, None, Some(InputPrecision::TF32), Some(1));
-    let _dot_tf32x3 = T::dot::<D, D>(dot, dot, None, Some(InputPrecision::TF32x3), None);
-    let _dot_ieee = T::dot::<D, D>(dot, dot, None, Some(InputPrecision::IEEE), None);
+    let dot = T::dot::<D, D>(lhs, rhs, None, InputPrecision::TF32, Some(1));
+    let _dot_tf32x3 = T::dot::<D, D>(dot, dot, None, InputPrecision::TF32x3, None);
+    let _dot_ieee = T::dot::<D, D>(dot, dot, None, InputPrecision::IEEE, None);
     // One scale per 32 elements along K: `dot` is 32x32, so `[M, K / 32]` = [32, 1].
     let scale = T::zeros::<i8>(&[32, 1]);
     // Packed fp4 (`E2M1x2`) holds two values per element along K, so K is 64: [32, 2].

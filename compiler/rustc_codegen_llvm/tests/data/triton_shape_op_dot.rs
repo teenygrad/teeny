@@ -40,7 +40,7 @@ include!("triton_prelude.rs");
 // one of its inputs, compiling a wrong-shaped kernel.
 fn shape_op<T: Triton, D: Float, const BLOCK_SIZE: i32>() {
     let a = T::zeros::<D>(&[32, 64]);
-    let _ = T::dot::<D, D>(a, a, None, None, None);
+    let _ = T::dot::<D, D>(a, a, None, InputPrecision::IEEE, None);
 }
 
 type LlvmTriton = triton::llvm::triton::LlvmTriton;

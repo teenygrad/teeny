@@ -898,13 +898,13 @@ pub mod triton {
         /// Matrix (or batched matrix) multiply.
         ///
         /// - `acc`: optional accumulator tensor added to the result.
-        /// - `input_precision`: Tensor Core precision for `f32 × f32` (default `None` = TF32 on capable hardware).
+        /// - `input_precision`: Tensor Core precision for `f32 × f32` (required; `IEEE` is `tt.dot`'s own default).
         /// - `max_num_imprecise_acc`: limit on imprecise accumulations (default `None`).
         fn dot<D: ty::Num, O: ty::Num>(
             a: Self::Tensor<D>,
             b: Self::Tensor<D>,
             acc: Option<Self::Tensor<O>>,
-            input_precision: Option<InputPrecision>,
+            input_precision: InputPrecision,
             max_num_imprecise_acc: Option<i32>,
         ) -> Self::Tensor<O>;
 
@@ -1587,7 +1587,7 @@ pub mod triton {
                     _a: Self::Tensor<D>,
                     _b: Self::Tensor<D>,
                     _acc: Option<Self::Tensor<O>>,
-                    _input_precision: Option<InputPrecision>,
+                    _input_precision: InputPrecision,
                     _max_num_imprecise_acc: Option<i32>,
                 ) -> Self::Tensor<O> {
                     tensor::LlvmTensor(0 as *mut O)
