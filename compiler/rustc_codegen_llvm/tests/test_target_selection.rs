@@ -747,3 +747,89 @@ fn an_option_chosen_at_run_time_is_rejected_as_an_optional_operand() {
     );
     assert!(result.is_err(), "expected a mask chosen at run time to be rejected");
 }
+
+/// The target features of a SpacemiT K3 X100 core (256-bit vectors, IME1) and of an A100 core
+/// (1024-bit vectors, IME2) that choose how a dot is lowered.
+const K3_X100: &str = "target-feature=+zvl256b,+xsmtvdot";
+const K3_A100: &str = "target-feature=+zvl1024b,+xsmtvdotii";
+
+/// Compiles `file` for `target` with `args` and returns its assembly.
+fn compile_to_asm(file: &str, target: &str, output_name: &str, args: &[&str]) -> String {
+    let args: Vec<&str> = ["--emit=asm"].into_iter().chain(args.iter().copied()).collect();
+    let result = try_compile(&data_file(file), target, output_name, &args);
+    assert!(result.is_ok(), "expected {file} to compile for {target} {args:?}: {result:?}");
+    std::fs::read_to_string(format!("/tmp/kernel-{output_name}.asm"))
+        .unwrap_or_else(|e| panic!("read the assembly for {file} on {target}: {e}"))
+}
+
+/// How many instructions in `asm` are `mnemonic`.
+fn count_instructions(asm: &str, mnemonic: &str) -> usize {
+    asm.lines().filter(|l| l.split_whitespace().next() == Some(mnemonic)).count()
+}
+
+/// Compiles both int8 kernels for a K3 core with `features` and asserts that each dot becomes the
+/// expected number of `smt.vmadot`s, which multiply one tile each: `[8x16x8 dot, 16x32x16 dot]`.
+fn assert_ime_tiles(core: &str, features: &str, expected: [usize; 2]) {
+    for (file, tiles) in ["triton_dot_int8.rs", "triton_dot_int8_no_acc.rs"].iter().zip(expected) {
+        let name = format!("{core}-int8-dot-{tiles}");
+        let asm = compile_to_asm(file, "riscv64-generic", &name, &["-C", features]);
+        assert_eq!(count_instructions(&asm, "smt.vmadot"), tiles, "{file} on {core}:\n{asm}");
+    }
+}
+
+#[test]
+fn test_x100_int8_dot_lowers_to_4x8x4() {
+    // teenygrad#381: 2 x 2 x 2 tiles of 4x8x4 (M x K x N), and 4 x 4 x 4 of them.
+    assert_ime_tiles("x100", K3_X100, [8, 64]);
+}
+
+#[test]
+fn test_a100_int8_dot_lowers_to_8x16x8() {
+    // teenygrad#381: exactly one tile of 8x16x8 (M x K x N), and 2 x 2 x 2 of them.
+    assert_ime_tiles("a100", K3_A100, [1, 8]);
+}
+
+#[test]
+fn test_int8_dot_lowers_to_tt_dot_for_every_target() {
+    // teenygrad#382: i8 operands, and an i32 result whether or not there is an accumulator. The
+    // CUDA capability is one whose tensor cores take i8: without them Triton widens a dot's
+    // operands as floats, which an integer dot fails to verify with.
+    let cases = [
+        ("triton_dot_int8.rs", "acc", "tensor<8x16xi8> * tensor<16x8xi8> -> tensor<8x8xi32>"),
+        (
+            "triton_dot_int8_no_acc.rs",
+            "no-acc",
+            "tensor<16x32xi8> * tensor<32x16xi8> -> tensor<16x16xi32>",
+        ),
+    ];
+    let targets = [
+        ("riscv64-generic", "target-cpu=generic-rv64"),
+        ("nvptx64-nvidia-cuda", "target-cpu=sm_90"),
+    ];
+    for (file, acc, types) in cases {
+        for (target, cpu) in targets {
+            let name = format!("int8-dot-{acc}-{target}");
+            compile_to_asm(file, target, &name, &["-C", cpu]);
+            let ttir = std::fs::read_to_string(format!("/tmp/kernel-{name}.ttir"))
+                .unwrap_or_else(|e| panic!("read the TTIR for {file} on {target}: {e}"));
+            let dots: Vec<&str> = ttir.lines().filter(|l| l.contains("tt.dot ")).collect();
+            assert!(
+                dots.len() == 1 && dots[0].contains(types),
+                "expected one dot of {types} on {target}, found {dots:?}:\n{ttir}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_int8_dot_without_ime_lowers_to_vector_multiplies() {
+    // teenygrad#382: a RISC-V core without IME widens and accumulates with RVV, and an x86 core
+    // with VNNI uses vpdpbusd.
+    let asm = compile_to_asm("triton_dot_int8.rs", "riscv64-generic", "rvv-int8-dot", &[]);
+    assert_eq!(count_instructions(&asm, "smt.vmadot"), 0, "IME without its extension:\n{asm}");
+    assert!(count_instructions(&asm, "vwmacc.vv") > 0, "no widening multiply-add:\n{asm}");
+
+    let x86 = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+avxvnni"];
+    let asm = compile_to_asm("triton_dot_int8.rs", "x86_64-unknown-linux-gnu", "vnni", &x86);
+    assert!(asm.contains("vpdpbusd"), "no VNNI dot:\n{asm}");
+}

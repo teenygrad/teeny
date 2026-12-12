@@ -2085,7 +2085,7 @@ impl<'a> TritonCodegen<'a> {
         _func: &Operand<'tcx>,
         _func_name: &str,
         args: &[Spanned<Operand<'tcx>>],
-        _destination: &Place<'tcx>,
+        destination: &Place<'tcx>,
         _target: &Option<BasicBlock>,
         _unwind: &UnwindAction,
         _call_source: &CallSource,
@@ -2156,11 +2156,19 @@ impl<'a> TritonCodegen<'a> {
             state,
         )?;
 
-        let a_ty: RankedTensorType<'a> = a
-            .r#type()
+        // The result's element type is `O`, which the accumulator shares. It may be wider than the
+        // operands' `D` (i8 x i8 -> i32, f16 x f16 -> f32).
+        let dest_ty = instance.instantiate_mir_and_normalize_erasing_regions(
+            tcx,
+            TypingEnv::fully_monomorphized(),
+            EarlyBinder::bind(tcx, destination.ty(mir, tcx).ty),
+        );
+        let dest_ty: RankedTensorType<'a> = self
+            .type_mapper
+            .map_type(self.module.context(), &tcx, &dest_ty)
             .try_into()
             .map_err(|e: melior::error::Error| MlirError::InvalidType { msg: e.to_string() })?;
-        let elem_ty = a_ty.element();
+        let elem_ty = dest_ty.element();
         let m = a_dims[0];
         let n = b_dims[1];
         let out_ty = tensor_type(&[m, n], elem_ty).into();
