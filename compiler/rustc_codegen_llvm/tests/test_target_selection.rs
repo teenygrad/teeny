@@ -833,3 +833,15 @@ fn test_int8_dot_without_ime_lowers_to_vector_multiplies() {
     let asm = compile_to_asm("triton_dot_int8.rs", "x86_64-unknown-linux-gnu", "vnni", &x86);
     assert!(asm.contains("vpdpbusd"), "no VNNI dot:\n{asm}");
 }
+
+#[test]
+fn test_cuda_int8_dot_uses_tensor_cores_only_from_k_32() {
+    // teeny#87: a tensor core instruction sums over 32 i8 values of K. The dot with K = 16 used to
+    // go to one too, which counted each product twice.
+    for (file, tensor_cores) in [("triton_dot_int8.rs", false), ("triton_dot_int8_no_acc.rs", true)]
+    {
+        let name = format!("cuda-int8-dot-{tensor_cores}");
+        let asm = compile_to_asm(file, "nvptx64-nvidia-cuda", &name, &["-C", "target-cpu=sm_80"]);
+        assert_eq!(asm.contains("mma.sync"), tensor_cores, "{file} on sm_80:\n{asm}");
+    }
+}
