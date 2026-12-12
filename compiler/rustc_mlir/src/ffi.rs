@@ -74,6 +74,7 @@ pub enum TargetBackend {
     Rocm = 1,
     Riscv = 2,
     X86 = 3,
+    Wasm = 4,
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +244,29 @@ impl Default for X86CompileOptions {
     }
 }
 
+/// FFI-safe compilation options for the WebAssembly backend.
+/// Mirrors `WasmCompileOptions` in `WasmBackend.h`. `cpu` is a real LLVM cpu
+/// name (`generic`, `bleeding-edge`, ...); NULL fields take the backend default.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct WasmCompileOptions {
+    pub target_triple: *const c_char,
+    pub cpu: *const c_char,
+    pub features: *const c_char,
+    pub debug: bool,
+}
+
+impl Default for WasmCompileOptions {
+    fn default() -> Self {
+        Self {
+            target_triple: std::ptr::null(),
+            cpu: std::ptr::null(),
+            features: std::ptr::null(),
+            debug: false,
+        }
+    }
+}
+
 /// Union of all per-backend option structs.  Only the member corresponding to
 /// `CompileOptions::backend` may be read.
 ///
@@ -255,6 +279,7 @@ pub union CompileOptionsData {
     pub cuda: CudaCompileOptions,
     pub riscv: RiscvCompileOptions,
     pub x86: X86CompileOptions,
+    pub wasm: WasmCompileOptions,
     // pub rocm:  RocmCompileOptions,  // reserved for future use
 }
 
@@ -274,6 +299,14 @@ impl CompileOptions {
         Self {
             backend: TargetBackend::Cuda,
             data: CompileOptionsData { cuda: CudaCompileOptions::default() },
+        }
+    }
+
+    /// Returns a `CompileOptions` populated with default WebAssembly settings.
+    pub fn default_wasm() -> Self {
+        Self {
+            backend: TargetBackend::Wasm,
+            data: CompileOptionsData { wasm: WasmCompileOptions::default() },
         }
     }
 
@@ -306,6 +339,7 @@ mod tests {
         assert_eq!(TargetBackend::Rocm as u32, 1);
         assert_eq!(TargetBackend::Riscv as u32, 2);
         assert_eq!(TargetBackend::X86 as u32, 3);
+        assert_eq!(TargetBackend::Wasm as u32, 4);
     }
 
     #[test]

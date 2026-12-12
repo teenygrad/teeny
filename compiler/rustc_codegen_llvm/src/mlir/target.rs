@@ -55,11 +55,15 @@ pub(crate) fn resolve(sess: &Session) -> (CompileOptions, &'static str, Vec<CStr
             let (options, keep_alive) = resolve_x86(sess);
             (options, "x86", keep_alive)
         }
+        Arch::Wasm32 => {
+            let (options, keep_alive) = resolve_wasm(sess);
+            (options, "wasm", keep_alive)
+        }
         other => sess.dcx().fatal(format!(
             "the `mlir` codegen backend does not support target architecture `{}`; supported \
              architectures are `nvptx64` (via the `nvptx64-nvidia-cuda` target), \
-             `riscv32`/`riscv64` (via the `riscv64-generic` target) and `x86_64` (via \
-             `x86_64-unknown-linux-gnu`)",
+             `riscv32`/`riscv64` (via the `riscv64-generic` target), `x86_64` (via \
+             `x86_64-unknown-linux-gnu`) and `wasm32` (via the `wasm32-teeny-kernel` target)",
             other.desc(),
         )),
     }
@@ -167,6 +171,31 @@ fn resolve_x86(sess: &Session) -> (CompileOptions, Vec<CString>) {
     options.data.x86.debug =
         tracing::enabled!(target: crate::mlir::LOG_TARGET, tracing::Level::TRACE);
 
+    let mut keep_alive = vec![cpu_c, features_c];
+    keep_alive.extend(triple_c);
+    (options, keep_alive)
+}
+
+/// wasm32: `-C target-cpu` is a real LLVM cpu name (the target spec defaults it
+/// to `generic`); features are the spec's (`+simd128`) plus `-C target-feature`.
+fn resolve_wasm(sess: &Session) -> (CompileOptions, Vec<CString>) {
+    let cpu = crate::llvm_util::target_cpu(sess);
+    let cpu_c = CString::new(cpu).unwrap_or_else(|_| {
+        sess.dcx().fatal(format!("`-C target-cpu` value `{cpu}` contains a NUL byte"))
+    });
+    let triple_c = CString::new(sess.target.llvm_target.as_ref()).ok();
+    let features_c = CString::new(crate::llvm_util::global_llvm_features(sess, false).join(","))
+        .unwrap_or_else(|_| sess.dcx().fatal("wasm target features contain a NUL byte"));
+
+    let mut options = CompileOptions::default_wasm();
+    // default_wasm() sets the wasm variant of the union.
+    options.data.wasm.cpu = cpu_c.as_ptr();
+    options.data.wasm.features = features_c.as_ptr();
+    if let Some(triple_c) = &triple_c {
+        options.data.wasm.target_triple = triple_c.as_ptr();
+    }
+    options.data.wasm.debug =
+        tracing::enabled!(target: crate::mlir::LOG_TARGET, tracing::Level::TRACE);
     let mut keep_alive = vec![cpu_c, features_c];
     keep_alive.extend(triple_c);
     (options, keep_alive)

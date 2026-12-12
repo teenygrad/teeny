@@ -29,6 +29,7 @@
 // can reference CudaCompileOptions in its union.
 #include "triton/backend/CudaBackend.h"
 #include "triton/backend/RiscvBackend.h"
+#include "triton/backend/WasmBackend.h"
 #include "triton/backend/X86Backend.h"
 
 namespace mlir {
@@ -45,6 +46,7 @@ enum TargetBackend : uint32_t {
   TargetBackend_Rocm = 1,
   TargetBackend_Riscv = 2,
   TargetBackend_X86 = 3,
+  TargetBackend_Wasm = 4,
 };
 
 // ---------------------------------------------------------------------------
@@ -65,6 +67,7 @@ union CompileOptionsData {
   CudaCompileOptions cuda;
   RiscvCompileOptions riscv;
   X86CompileOptions x86;
+  WasmCompileOptions wasm;
   // RocmCompileOptions  rocm;   // reserved for future use
 };
 

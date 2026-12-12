@@ -156,6 +156,17 @@ protected:
   /// gather then takes the portable stack-buffer lowering.
   virtual unsigned rvvMinVlen() const { return 0; }
 
+  /// Whether dots the target has no special lowering for become loops
+  /// (ConvertDotGeneric's `rolled` mode) instead of vector.contract, which is
+  /// fully unrolled: for targets where code size matters more than the last
+  /// few percent of speed.
+  virtual bool rollDots() const { return false; }
+
+  /// Whether math functions (`exp`, `tanh`, ...) are lowered to MLIR's
+  /// vectorized polynomial approximations instead of libm calls: for targets
+  /// with no vector math library, where per-element calls are costly.
+  virtual bool approximateMath() const { return false; }
+
   /// Width in bits of the x86 shuffles tt.gather can use: 256 with AVX2, 128
   /// with SSSE3, 0 on other targets.
   unsigned x86ShuffleBits() const;

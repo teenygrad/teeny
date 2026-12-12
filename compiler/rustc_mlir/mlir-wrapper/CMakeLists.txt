@@ -80,7 +80,9 @@ set(WRAPPER_SOURCES
     triton/backend/ElfCpuBackend.cpp
     triton/backend/RiscvBackend.cpp
     triton/backend/X86Backend.cpp
+    triton/backend/WasmBackend.cpp
     triton/backend/UpliftWhileToFor.cpp
+    triton/backend/ApproximateMath.cpp
 )
 
 # Create static library
@@ -89,7 +91,8 @@ add_library(mlir-wrapper STATIC ${WRAPPER_SOURCES})
 # UpliftWhileToFor.cpp instantiates an MLIR rewriter, whose vtable references
 # typeinfo that LLVM (built without RTTI) doesn't have, so it is compiled
 # without RTTI too.
-set_source_files_properties(triton/backend/UpliftWhileToFor.cpp PROPERTIES
+set_source_files_properties(triton/backend/UpliftWhileToFor.cpp
+    triton/backend/ApproximateMath.cpp PROPERTIES
     COMPILE_OPTIONS -fno-rtti)
 
 # riscv64 libsleef.a cross-built by rustc_mlir/build.rs, which RiscvBackend
